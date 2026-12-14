@@ -1,0 +1,131 @@
+#cloud-config
+# SPDX-License-Identifier: GPL-2.0+
+# Copyright (c) 2026 Zorro Lang <zlang@kernel.org>. All Rights Reserved.
+hostname: gmv
+# Cloud-init set_hostname may run too early (init-local stage) to see the
+# user-data, and some distros reset the hostname anyway. Keep the image
+# default during cloud-init, then set the final hostname in runcmd via
+# hostnamectl, which works on all systemd distributions.
+preserve_hostname: true
+
+# We've growed the rootfs qcow2 file to 20G or more, now enable it
+growpart:
+  mode: auto
+  devices: ['/']
+# rootfs resize
+resize_rootfs: true
+
+# Create users for testing
+users:
+  - name: root
+  - name: fsgqa
+    gecos: xfstests user 1
+    primary_group: fsgqa
+    groups: [fsgqa]
+    shell: /bin/bash
+  - name: fsgqa2
+    gecos: xfstests user 2
+    primary_group: fsgqa2
+    groups: [fsgqa2]
+    shell: /bin/bash
+  - name: 123456-fsgqa
+    gecos: xfstests numeric user
+    primary_group: 123456-fsgqa
+    groups: [123456-fsgqa]
+    shell: /bin/bash
+
+# Allow the root login with password
+ssh_pwauth: true
+# Set root password. No space after the colon: cloud-init passes the
+# whole string after ':' to chpasswd verbatim, a leading space would
+# become part of the password
+chpasswd:
+  list: |
+    root:hammer
+  expire: false
+
+write_files:
+  - path: /etc/dnf/dnf.conf
+    append: true
+    content: |
+      minrate=10
+      timeout=120
+      fastestmirror=True
+      max_parallel_downloads=10
+  - path: /etc/sysctl.d/99-ci-kernel-hardening.conf
+    permissions: '0644'
+    owner: root:root
+    content: |
+      # Force a kernel panic when receiving an unknown NMI (triggered via host
+      # 'virsh inject-nmi') to smash lockups
+      kernel.unknown_nmi_panic = 1
+      kernel.panic_on_io_nmi = 1
+      kernel.panic_on_oops = 1
+
+  # Ephemeral Bridge Service: Stream kernel ring buffer to ttyS1 *only* during the first boot before GRUB takes effect
+  - path: /etc/systemd/system/dmesg-to-serial1.service
+    permissions: '0644'
+    owner: root:root
+    content: |
+      [Unit]
+      Description=Stream Kernel Ring Buffer to Serial1 (ttyS1)
+      After=local-fs.target
+      DefaultDependencies=no
+
+      [Service]
+      Type=simple
+      SELinuxContext=system_u:system_r:unconfined_service_t:s0
+      ExecStart=/bin/sh -c "dmesg -w"
+      StandardOutput=file:/dev/ttyS1
+      StandardError=file:/dev/ttyS1
+      Restart=always
+      RestartSec=1s
+
+      [Install]
+      WantedBy=multi-user.target
+
+  # sshd uses first-match-wins, and this 00- file sorts before any
+  # distro drop-in (e.g. 50-redhat.conf), so it reliably enables root
+  # password login without sed'ing the distro config files
+  - path: /etc/ssh/sshd_config.d/00-gmv.conf
+    permissions: '0644'
+    owner: root:root
+    content: |
+      PermitRootLogin yes
+      PasswordAuthentication yes
+
+# Redirect all output to ttyS2 which will be a file of host. Must be '>'
+# not '>>': for '>>' cloud-init opens the target in append mode, and
+# Python 3.6 (Rocky 8) fails to open a tty that way (ESPIPE on the
+# initial seek), silently skipping the redirection
+output:
+  all: "> /dev/ttyS2"
+
+runcmd:
+  # Set the final hostname, works on all systemd distributions
+  - hostnamectl set-hostname gmv
+  # Set kernel printk threshold to maximum (8) to force all debug messages
+  # through the serial console without omission
+  - echo "8 8 8 8" > /proc/sys/kernel/printk
+  - restorecon -v /etc/systemd/system/dmesg-to-serial1.service
+  # Appply above changes for sysctl and systemd
+  - sysctl --system
+  - systemctl mask serial-getty@ttyS1.service
+  - systemctl daemon-reload
+  - systemctl enable --now dmesg-to-serial1
+
+  # Root SSH login with password is enabled by the 00-gmv.conf drop-in
+  # written above
+  - [ systemctl, restart, sshd ]
+
+  # - [ systemctl, enable, --now, cockpit.socket ]
+  # build xfstests
+  - dnf -y --nogpgcheck --setopt=strict=0 install acl attr automake bc dbench dump e2fsprogs fio gawk gcc gdbm-devel git indent kernel-devel libacl-devel libaio-devel libcap-devel libtool liburing-devel libuuid-devel lvm2 make psmisc python3 quota sed sqlite udftools xfsprogs xfsprogs-devel xfsprogs-xfs_scrub fsverity-utils xfsdump
+  - |
+    set -e
+    wipefs -a /dev/vdb
+    wipefs -a /dev/vdc
+    wipefs -a /dev/vdd
+    mkdir -p /mnt/test
+    mkdir -p /mnt/scratch
+    echo "VM installation Done!"

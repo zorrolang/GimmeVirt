@@ -1,0 +1,47 @@
+##/bin/bash
+# SPDX-License-Identifier: GPL-2.0+
+# Copyright (c) 2026 Zorro Lang <zlang@kernel.org>. All Rights Reserved.
+
+# The main script (gmv) sets GMV_DIR to the project root; compute it here
+# as well so the file also works when sourced standalone
+if [ -z "$GMV_DIR" ];then
+	GMV_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+fi
+
+. "$GMV_DIR/common/install"
+
+_set_cmd_prog()
+{
+	local name="$1"
+	local capname=${name^^}
+	capname=${capname//-/_}
+
+	eval ${capname}_PROG=$(type -P "$name")
+
+	if [ ! -x "$(eval echo \${${capname}_PROG})" ];then
+		unset ${capname}_PROG
+		return 1
+	fi
+	return 0
+}
+
+# _require_progs cmdA cmdB ...
+#
+# You'll get CMD_PROG=$(type -P $cmd) if it returns
+# Or exit 1
+_require_progs()
+{
+	local cmd
+
+	for cmd in "$@";do
+		_set_cmd_prog "$cmd" || _fatal "Miss $cmd command!"
+	done
+}
+
+# Require root permission
+_require_root_permission()
+{
+	if [ "$EUID" -ne 0 ];then
+		_fatal "Permission not enough! Please run with root or sudo"
+	fi
+}
