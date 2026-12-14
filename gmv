@@ -39,6 +39,7 @@ VIRT_NAME=""
 VIRT_INSTALL_ARGS=()
 MEMORY_SIZE=8192
 CPU_CNT=4
+WAIT_IP_TIMEOUT=180
 WORK_MODE="new"
 
 download_fedora_rawhide()
@@ -79,8 +80,8 @@ download_image()
 
 usage()
 {
-	echo "Usage-1: $0 <-n|--name virt_name> [-c ncpu] [-m memsize] [-s|--image-file file] [--image-root path] [-T|--template name] [-L|--log file] [--overwrite] [--console]"
-	echo "Usage-2: $0 <-n|--name virt_name> <-S|--start> [--console]"
+	echo "Usage-1: $0 <-n|--name virt_name> [-c ncpu] [-m memsize] [-s|--image-file file] [--image-root path] [-T|--template name] [-L|--log file] [--ip-timeout <secs>] [--overwrite] [--console]"
+	echo "Usage-2: $0 <-n|--name virt_name> <-S|--start> [--ip-timeout <secs>] [--console]"
 	echo "Usage-3: $0 <-n|--name virt_name> <-d|--destroy>"
 	echo "Usage-4: $0 <-l|--list>"'
 
@@ -95,6 +96,7 @@ General options:
     --console			Use current terminal to attach to the console of VM
     -T|--template		Use a cloud yaml file (as a template) to init the system
     -L|--log			Log file prefix (dmesg and cloud-init output)
+    --ip-timeout <secs>		Wait for the virt to get an ipv4 address after creation/start, 180 by default, 0 to skip
     -l|--list			List all existed VMs
     -h|--help			usage
 
@@ -134,7 +136,7 @@ check_args()
 parse_args()
 {
 	local short_opts="c:dlL:m:n:s:ST:h"
-	local long_opts="console,destroy,name:,image-file:,image-root:,list,log:,start,template:,overwrite,help"
+	local long_opts="console,destroy,name:,image-file:,image-root:,list,log:,start,template:,overwrite,help,ip-timeout:"
 
 	# Note: The '+' prefix in getopt's option string preserves the existing
 	# behavior that option parsing stops at the first non-option test argument.
@@ -189,6 +191,13 @@ parse_args()
 			;;
 		-L|--log)
 			VIRT_LOG="$2"
+			shift
+			;;
+		--ip-timeout)
+			if ! [[ "$2" =~ ^[0-9]+$ ]];then
+				usage "Invalid --ip-timeout value: $2"
+			fi
+			WAIT_IP_TIMEOUT="$2"
 			shift
 			;;
 		--console)
@@ -378,6 +387,45 @@ pre_new_virt()
 	pre_new_virt_others
 }
 
+# Wait for the new/started virt to get at least one ipv4 address, then
+# print ALL addresses found (each with its network) and the ssh login
+# hints. Only libvirt-managed networks are covered: addresses from an
+# external network (e.g. a host bridge with its own dhcp) don't show up
+# in the libvirt dhcp leases. Not an error if no address: the virt
+# might not use dhcp
+wait_virt_ip()
+{
+	# No need to wait if the user is attaching to the console, or the
+	# waiting is disabled (--ip-timeout 0), or the virt doesn't exist
+	# (e.g. virt-install --dry-run/--print-xml doesn't define it)
+	if [ "$ATTACH_CONSOLE" = "yes" ] || [ "$WAIT_IP_TIMEOUT" -le 0 ];then
+		return 0
+	fi
+	_is_virt_exist "$VIRT_NAME" || return 0
+
+	echo "Waiting for ${VIRT_NAME} to get an ipv4 address (timeout ${WAIT_IP_TIMEOUT}s)..."
+	local pairs
+	if _wait_virt_ip ${VIRT_NAME} ${WAIT_IP_TIMEOUT};then
+		pairs=$(_virt_ip_list ${VIRT_NAME})
+		# The lease might have vanished between the two calls above,
+		# don't print empty headers
+		if [ -n "$pairs" ];then
+			echo "${VIRT_NAME} ipv4 address(es):"
+			while read -r net ip;do
+				[ -z "$net" ] && continue
+				echo "  $net    $ip"
+			done <<< "$pairs"
+			echo "You can login by:"
+			while read -r net ip;do
+				[ -z "$net" ] && continue
+				echo "  ssh root@$ip    ($net)"
+			done <<< "$pairs"
+		fi
+	else
+		echo "Warning: no ipv4 address after ${WAIT_IP_TIMEOUT}s, check 'virsh domifaddr ${VIRT_NAME}'"
+	fi
+}
+
 new_virt()
 {
 	local ret=0
@@ -389,6 +437,7 @@ new_virt()
 	# virt-install exit code, so the EXIT trap can clean up on failure
 	if [ "$ret" -eq 0 ];then
 		echo "Use 'virsh console ${VIRT_NAME}' to attach the running vm, Ctrl + ] to detach"
+		wait_virt_ip
 	fi
 	return $ret
 }
@@ -396,10 +445,11 @@ new_virt()
 boot_virt()
 {
 	if [ "$ATTACH_CONSOLE" != "yes" ];then
-		_virt_start ${VIRT_NAME}
+		_virt_start ${VIRT_NAME} || return $?
 	else
-		_virt_start ${VIRT_NAME} --console
+		_virt_start ${VIRT_NAME} --console || return $?
 	fi
+	wait_virt_ip
 }
 
 list_virt()
@@ -430,9 +480,12 @@ _require_root_permission
 # Only check the commands the chosen work mode actually needs
 case "$WORK_MODE" in
 new)
-	_require_progs curl qemu-img realpath virsh virt-install
+	_require_progs curl gawk qemu-img realpath virsh virt-install
 	;;
-boot|list|destroy)
+boot)
+	_require_progs gawk virsh
+	;;
+list|destroy)
 	_require_progs virsh
 	;;
 esac
