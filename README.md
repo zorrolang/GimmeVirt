@@ -39,7 +39,8 @@ below for all the details.
 
 ```
 gmv -n|--name <name> [-c ncpu] [-m memsize] [-s|--image-file file]
-    [--image-root path] [-T|--template name] [-L|--log file]
+    [-D|--download-image name] [--image-root path]
+    [-T|--template name] [-L|--log file]
     [--overwrite] [--console] [--ip-timeout <secs>]
 ```
 
@@ -51,7 +52,8 @@ installs the VM with `virt-install` + cloud-init, and starts it.
 | Option | Description |
 |---|---|
 | `-n`, `--name` | Name of the virt (required). Must start with a letter or digit; only `[A-Za-z0-9._-]` is allowed |
-| `-s`, `--image-file` | Local (source) image file, copied as the VM's rootfs. Without it, the latest Fedora Rawhide cloud qcow2 is downloaded automatically to `<image-root>/src_images/` |
+| `-s`, `--image-file` | Local (source) image file, copied as the VM's rootfs. Without it, a cloud image is downloaded automatically to `<image-root>/src_images/` |
+| `-D`, `--download-image` | Which cloud image to download when no `-s` is given: `fedora-rawhide` (default), `rocky8`, `rocky9` or `rocky10` |
 | `--image-root` | The root path of libvirt images, `/var/lib/libvirt/images` by default |
 | `-T`, `--template` | Cloud-init template `cloud-template/<name>.yaml`, `default` by default (see below) |
 | `-c` | The number of vCPUs, `4` by default |
@@ -69,6 +71,9 @@ sudo ./gmv -n myvirt -s ./my_image_file.qcow2
 
 # Create without -s: download the latest Fedora Rawhide image first
 sudo ./gmv -n rawhide-test
+
+# Download a Rocky Linux cloud image instead
+sudo ./gmv -n rocky-test -D rocky10
 
 # Custom hardware and image root (e.g. another disk)
 sudo ./gmv -n big-test -s ./fedora.qcow2 -c 8 -m 16384 --image-root /data/libvirt-images

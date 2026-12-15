@@ -107,10 +107,13 @@ write_files:
   @@GMV_SSH_KEYFILES@@
   # @@GMV_SSH_KEY_END@@
 
-# Redirect all output to ttyS2 which will be a file of host. Must be '>'
-# not '>>': for '>>' cloud-init opens the target in append mode, and
-# Python 3.6 (Rocky 8) fails to open a tty that way (ESPIPE on the
-# initial seek), silently skipping the redirection
+# Redirect all output to ttyS2 which will be a file on the host. Use
+# ">" not ">>": cloud-init opens the target in "a" (append) mode for
+# ">>", and Python 3.6 (Rocky 8) fails to open a tty device in append
+# mode -- the initial lseek gets ESPIPE (OSError: [Errno 29] Illegal
+# seek) and cloud-init silently skips the redirection. ">" is
+# equivalent here: the guest-side open mode doesn't matter for a
+# serial device, qemu always appends to the host file.
 output:
   all: "> /dev/ttyS2"
 
