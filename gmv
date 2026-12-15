@@ -608,12 +608,38 @@ pre_new_virt_others()
 	VIRT_INSTALL_ARGS+=(--network network=default)
 	VIRT_INSTALL_ARGS+=(--graphics none)
 	VIRT_INSTALL_ARGS+=(--import)
+	# A new VM is a new generation, the logs of the old generation
+	# (if any) are not needed any more. qemu appends (see below), so
+	# clear them explicitly here. Skip for print-only runs
+	# (-- --dry-run/--print-xml): those are for debugging and must
+	# not wipe the logs a previous -d preserved for post-mortem
+	local print_only=no
+	local arg
+	for arg in "${VIRT_REMAIN_ARGS[@]}"; do
+		if [ "$arg" = "--dry-run" ] || [ "$arg" = "--print-xml" ];then
+			print_only=yes
+			break
+		fi
+	done
+	if [ "$print_only" != "yes" ];then
+		rm -f "${VIRT_LOG}.dmesg" "${VIRT_LOG}.output"
+	fi
 	# Serial0 for host PTY (virsh console ${VIRT_NAME}\)
 	VIRT_INSTALL_ARGS+=(--serial pty)
-	# Serial1 for kernel dmesg log
-	VIRT_INSTALL_ARGS+=(--serial file,path=${VIRT_LOG}.dmesg)
+	# Serial1 for kernel dmesg log. Note: quote only the value, the
+	# option and the value must stay two separate array elements --
+	# a single "--serial file,path=..." element would reach
+	# virt-install as one argument and its argparse can't parse it
+	VIRT_INSTALL_ARGS+=(--serial "file,path=${VIRT_LOG}.dmesg")
 	# Serial2 for cloud-init running log (userspace)
-	VIRT_INSTALL_ARGS+=(--serial file,path=${VIRT_LOG}.output)
+	VIRT_INSTALL_ARGS+=(--serial "file,path=${VIRT_LOG}.output")
+	# Open the two file serials in append mode, otherwise qemu
+	# truncates the host log files at every domain start and the
+	# logs of the previous boot (e.g. a kernel panic) are wiped.
+	# Note: --xml only affects the first matching node, and the
+	# positional index depends on the fixed serial order above
+	VIRT_INSTALL_ARGS+=(--xml "./devices/serial[2]/source/@append=on")
+	VIRT_INSTALL_ARGS+=(--xml "./devices/serial[3]/source/@append=on")
 	VIRT_INSTALL_ARGS+=(--console pty,target_type=serial)
 
 	if [ "$ATTACH_CONSOLE" != "yes" ];then

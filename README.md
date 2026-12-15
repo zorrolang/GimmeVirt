@@ -96,6 +96,12 @@ on the host:
 | ttyS1 | kernel dmesg | `<log>.dmesg` |
 | ttyS2 | cloud-init / userspace output | `<log>.output` |
 
+The log files are opened in append mode, so they survive domain
+restarts: every reboot (guest reboot, `-S`, or a restart after a kernel
+install) keeps appending to the same files, so the log of a failed boot
+(e.g. a kernel panic) is never wiped. Creating a new VM (including
+`--overwrite`) starts a new log generation and clears the old files.
+
 `-L` sets the log base path, `/tmp/<name>.log` by default:
 
 ```bash
