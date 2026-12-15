@@ -149,3 +149,198 @@ _virt_force_cleanup()
 
 	return $ret
 }
+
+# _virt_customize <image> [virt-customize options...]
+#
+# Thin wrapper of virt-customize (libguestfs): run all the given
+# operations on an offline disk image in ONE call, because each call
+# spawns a guestfs appliance (~10-30s). Callers should batch their
+# operations instead of calling this repeatedly.
+#
+# No _fatal: a missing virt-customize is a return 1, so the caller can
+# fall back to another injection path.
+_virt_customize()
+{
+	local image="$1"
+	shift
+
+	if [ -z "$(type -P virt-customize)" ];then
+		echo "Miss virt-customize command! (libguestfs-tools)" >&2
+		return 1
+	fi
+
+	virt-customize -a "$image" "$@"
+}
+
+# _sshkeys_scan
+#
+# Scan the SSH_KEY_DIR (default $GMV_DIR/ssh-keys) directory and build
+# the normalized key manifest in the global arrays below. This is the
+# single source of truth shared by the offline (virt-customize) and the
+# cloud-init injection paths, so the two paths can never drift apart.
+# Invalid key files print a warning to stderr and are skipped.
+#
+# Output globals:
+#   SSH_PUB_FILES    - valid *.pub files to inject
+#   SSH_PRIV_FILES   - valid private key files to install
+#                      (as ~user/.ssh/<basename>)
+#   SSH_DERIVED_PUBS - public key lines derived from private keys
+#                      whose *.pub file is missing or invalid
+#   SSH_IDFILES      - IdentityFile lines for the ssh client config
+_sshkeys_scan()
+{
+	local f
+	local -A read_pubs=()
+
+	[ -n "$SSH_KEYGEN_PROG" ] || SSH_KEYGEN_PROG=$(type -P ssh-keygen)
+	if [ -z "$SSH_KEYGEN_PROG" ];then
+		echo "Miss ssh-keygen command!" >&2
+		return 1
+	fi
+
+	SSH_PUB_FILES=()
+	SSH_PRIV_FILES=()
+	SSH_DERIVED_PUBS=()
+	SSH_IDFILES=()
+
+	if [ ! -d "$SSH_KEY_DIR" ];then
+		return 0
+	fi
+	for f in "$SSH_KEY_DIR"/*.pub; do
+		[ -f "$f" ] || continue
+		if $SSH_KEYGEN_PROG -l -f "$f" > /dev/null 2>&1;then
+			SSH_PUB_FILES+=("$f")
+			read_pubs["$(basename "$f" .pub)"]=1
+		else
+			echo "Warning: $f is not a public key file, ignore it!" >&2
+		fi
+	done
+	for f in "$SSH_KEY_DIR"/*; do
+		[ -f "$f" ] || continue
+		case "$f" in
+		*.pub)
+			continue
+			;;
+		esac
+		# The -P "" makes ssh-keygen fail immediately on a
+		# passphrase-protected key instead of hanging on an
+		# interactive /dev/tty prompt
+		if $SSH_KEYGEN_PROG -y -P "" -f "$f" > /dev/null 2>&1;then
+			SSH_PRIV_FILES+=("$f")
+			SSH_IDFILES+=("IdentityFile ~/.ssh/$(basename "$f")")
+			if [ -z "${read_pubs[$(basename "$f")]}" ];then
+				SSH_DERIVED_PUBS+=("$($SSH_KEYGEN_PROG -y -P "" -f "$f")")
+			fi
+		else
+			echo "Warning: $f is not a private key file, ignore it!" >&2
+		fi
+	done
+}
+
+# _virt_image_inspectable <image>
+#
+# Check if the guestfs appliance can inspect the image: the host kernel
+# must support the image filesystems (e.g. btrfs support is not in the
+# default RHEL repos), and the fs tools must be in the appliance (e.g.
+# libguestfs-fssupport). The offline injection only works when this
+# succeeds; callers fall back to cloud-init otherwise.
+_virt_image_inspectable()
+{
+	local image="$1"
+
+	if [ -z "$(type -P virt-filesystems)" ];then
+		return 1
+	fi
+	virt-filesystems -a "$image" > /dev/null 2>&1
+}
+
+# _virt_inject_sshkeys <image> [user]
+#
+# Inject the ssh key manifest (see _sshkeys_scan) into an offline disk
+# image via virt-customize, in ONE appliance run: pubkeys to the user's
+# authorized_keys, private keys to ~user/.ssh (0600, correct ownership),
+# the ssh client config, and an SELinux relabel at last.
+#
+# Return 0 on success, 1 on failure (no _fatal: the caller decides
+# whether to fall back to the cloud-init injection).
+_virt_inject_sshkeys()
+{
+	local image="$1"
+	local user="${2:-root}"
+	local ops=()
+	local f
+	local i
+	local tmpdir=""
+	local cfglines=""
+	local l
+	local ret=0
+
+	[ -f "$image" ] || {
+		echo "Can't find the image: $image" >&2
+		return 1
+	}
+
+	_sshkeys_scan || return 1
+
+	# No keys at all: a true no-op, don't start a guestfs appliance
+	# just for an --selinux-relabel
+	if [ ${#SSH_PUB_FILES[@]} -eq 0 ] && \
+	   [ ${#SSH_DERIVED_PUBS[@]} -eq 0 ] && \
+	   [ ${#SSH_PRIV_FILES[@]} -eq 0 ];then
+		return 0
+	fi
+
+	if [ ${#SSH_DERIVED_PUBS[@]} -gt 0 ];then
+		tmpdir=$(mktemp -d /tmp/gmv-sshkeys.XXXXXX) || {
+			echo "Can't create a temp dir" >&2
+			return 1
+		}
+	fi
+
+	for f in "${SSH_PUB_FILES[@]}"; do
+		ops+=(--ssh-inject "$user:file:$f")
+	done
+	for ((i = 0; i < ${#SSH_DERIVED_PUBS[@]}; i++)); do
+		# --ssh-inject needs a file, materialize the derived keys
+		printf '%s\n' "${SSH_DERIVED_PUBS[$i]}" > "$tmpdir/derived-$i.pub"
+		ops+=(--ssh-inject "$user:file:$tmpdir/derived-$i.pub")
+	done
+
+	if [ ${#SSH_PRIV_FILES[@]} -gt 0 ];then
+		# The copy-in target directory must exist in the image
+		# first, then install the private keys into the user's
+		# ~/.ssh with proper mode/ownership, then the user's ssh
+		# client config, and remove the image-side key copy at
+		# last
+		ops+=(--mkdir /tmp/gmv-sshkeys)
+		for f in "${SSH_PRIV_FILES[@]}"; do
+			ops+=(--copy-in "$f:/tmp/gmv-sshkeys/")
+		done
+		# The config lines are %q-escaped here and re-parsed by the
+		# shell inside the appliance
+		for l in "StrictHostKeyChecking no" "UserKnownHostsFile /dev/null" \
+			 "${SSH_IDFILES[@]}"; do
+			cfglines="$cfglines $(printf '%q' "$l")"
+		done
+		ops+=(--run-command "h=\$(getent passwd $user | cut -d: -f6); \
+[ -n \"\$h\" ] || exit 1; \
+grp=\$(id -gn $user); \
+install -d -m700 -o $user -g \"\$grp\" \"\$h/.ssh\"; \
+for k in /tmp/gmv-sshkeys/*; do \
+install -m600 -o $user -g \"\$grp\" \"\$k\" \"\$h/.ssh/\$(basename \"\$k\")\"; \
+done; \
+rm -rf /tmp/gmv-sshkeys; \
+printf '%s\n' $cfglines > \"\$h/.ssh/config\"; \
+chmod 600 \"\$h/.ssh/config\"; \
+chown $user:\"\$grp\" \"\$h/.ssh/config\"")
+	fi
+
+	ops+=(--selinux-relabel)
+
+	if ! _virt_customize "$image" "${ops[@]}";then
+		echo "Fail to inject ssh keys into $image (offline)" >&2
+		ret=1
+	fi
+	[ -n "$tmpdir" ] && rm -rf "$tmpdir"
+	return $ret
+}
