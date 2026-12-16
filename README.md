@@ -426,6 +426,47 @@ ignored by the koji way).
 If the VM doesn't come back, check the kernel messages in the serial log
 (`/var/log/gmv/<name>/dmesg.log` on the host).
 
+## Managing host bridges (scripts/bridge.sh)
+
+libvirt has no command to create a host bridge, and the default NAT
+network only reaches the host itself. To make VMs reachable from other
+machines, create a host bridge over a physical nic with the standalone
+tool (RHEL family only, via NetworkManager nmcli — a Debian variant
+needs a different backend, not implemented yet):
+
+```
+sudo ./scripts/bridge.sh create <brN> [-i|--iface nic] [--ip addr/prefix] [--gw addr] [--dns addr] [--stp]
+./scripts/bridge.sh show
+sudo ./scripts/bridge.sh delete <brN> [--force]
+```
+
+`create brN` refuses to touch an existing bridge. With `-i <nic>` the
+given nic is enslaved; without it the first usable **physical** nic is
+picked automatically (real hardware, ethernet type, no master —
+veth/vnet/wifi and other virtual devices are skipped). A nic can only
+be enslaved once. Enslaving a nic which carries the default route
+(e.g. the management nic on the first conversion) only prints a
+warning — make sure the connection you run this from survives (the
+console, another nic).
+
+The nic's existing connection is taken over: it is brought down, its
+autoconnect is turned off (so it never fights the slave after a
+reboot), and a **static** ip config of it is inherited by the bridge
+automatically when no `--ip` is given. Otherwise the bridge connection
+uses DHCP, `--ip`/`--gw`/`--dns` configure a static address. STP is
+off by default (`--stp` turns it on); the bridge MAC always comes
+from the slave nic automatically, it is never set by hand.
+
+```bash
+sudo ./scripts/bridge.sh create br0 -i enp1s0    # bridge the wired nic
+sudo ./scripts/bridge.sh create br1              # auto-pick the first free nic
+sudo ./scripts/bridge.sh delete br1 --force      # br1 still has its slave
+```
+
+`delete` refuses a bridge which has enslaved nics or carries the host
+default route, unless `--force` is given — deleting such a bridge
+takes the network of the bridge down.
+
 ## Pulling logs out of a VM (scripts/log_pull.sh)
 
 The rescue path for when the guest can't push its logs out by itself
