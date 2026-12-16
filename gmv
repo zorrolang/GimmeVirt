@@ -378,7 +378,7 @@ create_extra_disks()
 # _gen_user_data <template_yaml>
 #
 # Generate a temp cloud-init user-data file from the template. All ssh
-# keys found in ssh-keys/ are imported into the VM: the public keys
+# keys found in the ssh key dir (SSH_KEY_DIR) are imported into the VM: the public keys
 # (from *.pub files, and derived from private keys whose *.pub file is
 # missing or invalid) go to root's authorized_keys, each private key
 # goes to /root/.ssh/<basename> (0600), and if any private key exists
@@ -402,10 +402,10 @@ _gen_user_data()
 		return 1
 	}
 
-	if [ -d "$GMV_DIR/ssh-keys" ];then
+	if [ -d "$SSH_KEY_DIR" ];then
 		# Collect all valid public keys from *.pub files, remember
 		# the successfully read ones
-		for f in "$GMV_DIR/ssh-keys"/*.pub; do
+		for f in "$SSH_KEY_DIR"/*.pub; do
 			[ -f "$f" ] || continue
 			if $SSH_KEYGEN_PROG -l -f "$f" > /dev/null 2>&1;then
 				pubdata="${pubdata}$(cat "$f")"$'\n'
@@ -423,7 +423,7 @@ _gen_user_data()
 		# ssh-keygen fail immediately on a passphrase-protected key
 		# instead of hanging on an interactive /dev/tty prompt, such
 		# keys are warned and skipped
-		for f in "$GMV_DIR/ssh-keys"/*; do
+		for f in "$SSH_KEY_DIR"/*; do
 			[ -f "$f" ] || continue
 			case "$f" in
 			*.pub)
@@ -451,7 +451,7 @@ _gen_user_data()
 		# mangles C-style backslash escapes, and a pubkey comment
 		# can legitimately contain backslashes
 		GMV_PUBDATA="$pubdata" GMV_PRIVNAMES="$privnames" \
-		GMV_KEYDIR="$GMV_DIR/ssh-keys" $GAWK_PROG '
+		GMV_KEYDIR="$SSH_KEY_DIR" $GAWK_PROG '
 			BEGIN {
 				anypriv = 0
 				npub = split(ENVIRON["GMV_PUBDATA"], publist, "\n")

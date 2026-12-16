@@ -46,7 +46,7 @@ fi
 
 _require_progs ssh-keygen
 
-keydir="$GMV_DIR/ssh-keys"
+keydir="$SSH_KEY_DIR"
 key="$keydir/gmv_id"
 if [ -f "$key" ] || [ -f "$key.pub" ];then
 	if [ "$force" != "yes" ];then

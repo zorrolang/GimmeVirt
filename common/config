@@ -12,3 +12,13 @@ ROCKY_PUB="${ROCKY_PUB:-https://dl.rockylinux.org/pub/rocky/}"
 ROCKY_8_CLOUD_x86="${ROCKY_PUB%/}/8/images/x86_64/"
 ROCKY_9_CLOUD_x86="${ROCKY_PUB%/}/9/images/x86_64/"
 ROCKY_10_CLOUD_x86="${ROCKY_PUB%/}/10/images/x86_64/"
+
+# The directory of the ssh keys injected into VMs, overridable by
+# environment, e.g. SSH_KEY_DIR=/data/my-keys (GMV_DIR is computed by
+# common/rc before this file is sourced, so the default works from
+# any directory; ${GMV_DIR:-.} keeps a standalone sourcing of this
+# file from pointing at /ssh-keys)
+SSH_KEY_DIR="${SSH_KEY_DIR:-${GMV_DIR:-.}/ssh-keys}"
+# Normalize a trailing slash, a user-given /data/my-keys/ would print
+# double slashes in paths otherwise
+SSH_KEY_DIR="${SSH_KEY_DIR%/}"
