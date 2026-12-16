@@ -46,28 +46,85 @@ _virt_start()
 	$VIRSH_PROG start "$@"
 }
 
+# _virt_addr_list <name>
+#
+# Print "<mac> <ipv4>" of the virt from both address sources: the dhcp
+# lease database (libvirt networks only) and the qemu guest agent
+# (needs the agent channel in the domain xml, reports every nic no
+# matter the network mode -- the only way to see the ip of a bridge
+# nic, which has no lease). One line per address, deduped. The MAC is
+# the only common key of the two sources: the lease source names the
+# host-side vnet interface, the agent source the guest-side one.
+_virt_addr_list()
+{
+	local vname="$1"
+
+	# A nic with several addresses lists the extra rows with "-" for
+	# Name and MAC (and the order of ipv4/ipv6 rows is not fixed):
+	# carry the MAC of the last named row over the continuation rows,
+	# match on the protocol column, not on the whole line. The
+	# loopback is skipped; guest-internal virtual nics (docker0 etc.)
+	# are reported too, the caller filters them by the domain MACs
+	{
+		$VIRSH_PROG domifaddr "$vname" 2>/dev/null
+		$VIRSH_PROG domifaddr "$vname" --source agent 2>/dev/null
+	} | $GAWK_PROG '
+		/^[[:space:]]*Name/ || /^[- ]+$/ { mac = ""; next }
+		# Any named row starts a new interface -- also one without a
+		# MAC (tun0, wg0, ...): without this reset its address would
+		# be attributed to the previous nic
+		$1 != "-" { mac = "" }
+		$2 ~ /^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$/ { mac = tolower($2) }
+		$3 == "ipv4" && mac != "" && mac != "00:00:00:00:00:00" && $4 !~ /^127\./ {
+			split($4, a, "/"); print mac, a[1]
+		}' | sort -u
+}
+
 # _wait_virt_ip <name> [timeout]
 #
-# Wait for the virt to get at least one ipv4 address (from the libvirt
-# network dhcp lease database). Nothing is printed, return 0 if got at
-# least one address, 1 if timeout (or the virt is not running anymore).
-# The guest loopback (00:00:00:00:00:00 / 127.x) is skipped, it would
-# satisfy the waiting immediately and print a bogus "unknown 127.0.0.1"
+# Wait until EVERY nic of the virt has at least one ipv4 address, or
+# the timeout runs out. The NAT nic shows up in the lease database
+# right away, a bridge nic only via the guest agent once the guest is
+# up -- returning on the first address would silently drop the bridge
+# one. Nothing is printed. Return 0 if all nics got an address, 1 if
+# timeout (or the virt is not running anymore), 2 if the guest agent
+# still returns nothing after 60s (a hint for the caller that
+# qemu-guest-agent is likely missing).
 _wait_virt_ip()
 {
 	local vname="$1"
 	local timeout=${2:-180}
 	local waited=0
-	local ip
+	local nic_count
+	local has_bridge
+	local xml
+	local xml_macs
+	local agent_timeout=60
+	local got
+
+	# One dumpxml for both the nic count and the MACs of the domain
+	xml=$($VIRSH_PROG dumpxml "$vname" 2>/dev/null)
+	nic_count=$(echo "$xml" | grep -c "<interface ")
+	[ "$nic_count" -gt 0 ] || nic_count=1
+	has_bridge=$(echo "$xml" | grep -c "<source bridge=")
+	# Only the MACs of the domain count: the agent also reports the
+	# guest-internal virtual nics (docker0 etc.), which must not
+	# satisfy the wait
+	xml_macs=$(echo "$xml" | gawk '
+		match($0, /mac address=\x27([^\x27]+)\x27/, m) {print tolower(m[1])}')
 
 	while [ "$waited" -lt "$timeout" ];do
 		# The virt might crash or shut down during boot, stop waiting
 		_is_virt_running "$vname" || return 1
-		ip=$($VIRSH_PROG domifaddr "$vname" 2>/dev/null | \
-			awk '$3 == "ipv4" && $2 != "00:00:00:00:00:00" && $4 !~ /^127\./ {print $4}' | \
-			cut -d/ -f1)
-		if [ -n "$ip" ];then
-			return 0
+		got=$(_virt_addr_list "$vname" | $GAWK_PROG -v mlist="$xml_macs" '
+			BEGIN {n = split(mlist, a, "\n"); for (i = 1; i <= n; i++) known[a[i]] = 1}
+			known[$1] {print $1}' | sort -u | wc -l)
+		[ "$got" -ge "$nic_count" ] && return 0
+		# Only a bridge nic depends on the agent; give up on it early
+		# with a dedicated hint if the agent stays silent
+		if [ "$has_bridge" -gt 0 ] && [ "$waited" -ge "$agent_timeout" ] && \
+		   ! $VIRSH_PROG domifaddr "$vname" --source agent 2>/dev/null | grep -q ipv4;then
+			return 2
 		fi
 		sleep 5
 		waited=$((waited+5))
@@ -79,12 +136,9 @@ _wait_virt_ip()
 # _virt_ip_list <name>
 #
 # Print "<network> <ipv4>" of the virt, one line per address, e.g.
-# "default <ip>". No limit on the number of addresses: one
-# line for each ipv4 dhcp lease. The network name is resolved from the
-# virt xml: the source network/bridge of the interface which owns the
-# lease, matched by mac address -- the only stable key: the lease
-# source names the host-side iface (vnet0, or "-" when the mapping is
-# unknown), which other domifaddr sources don't share.
+# "default <ip>" or "br0 <ip>". No limit on the number of addresses.
+# The network name of each nic is resolved from the virt xml, matched
+# by the nic MAC (see _virt_addr_list for why the MAC).
 _virt_ip_list()
 {
 	local vname="$1"
@@ -113,13 +167,15 @@ _virt_ip_list()
 			if (mac != "" && src != "") print mac, src
 		}')
 
-	# Join the dhcp leases with above pairs by mac address
+	# Join the addresses (lease + agent) with above pairs by the MAC;
+	# drop the addresses whose MAC is not a nic of the domain (the
+	# agent also reports the guest-internal virtual nics)
 	while read -r mac ip;do
-		net=$(echo "$mac_net" | awk -v m="$mac" '$1 == m {print $2; exit}')
-		[ -z "$net" ] && net="unknown"
+		[ -z "$mac" ] && continue
+		net=$(echo "$mac_net" | $GAWK_PROG -v m="$mac" '$1 == m {print $2; exit}')
+		[ -z "$net" ] && continue
 		echo "$net $ip"
-	done < <($VIRSH_PROG domifaddr "$vname" 2>/dev/null | \
-		awk '$3 == "ipv4" && $2 != "00:00:00:00:00:00" && $4 !~ /^127\./ {split($4, a, "/"); print tolower($2), a[1]}')
+	done < <(_virt_addr_list "$vname")
 }
 
 _virt_shutdown()

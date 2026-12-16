@@ -63,7 +63,8 @@ below for all the details.
 gmv -n|--name <name> [-c ncpu] [-m memsize] [-s|--image-file file]
     [-D|--download-image name] [--image-root path]
     [-T|--template name] [-L|--log-dir dir]
-    [--share-dir dir] [--overwrite] [--console] [--ip-timeout <secs>]
+    [--share-dir dir] [--network net ...] [--overwrite] [--console]
+    [--ip-timeout <secs>]
 ```
 
 This is the main mode. It copies a source image as the VM's rootfs
@@ -82,6 +83,7 @@ installs the VM with `virt-install` + cloud-init, and starts it.
 | `-m` | The size of memory in MB, `8192` by default |
 | `-L`, `--log-dir` | Directory to keep the VM logs in (`dmesg.log`, `output.log`), `/var/log/gmv/<name>` by default (see below) |
 | `--share-dir` | Share a host directory into the VM as virtiofs, mounted at `/share` (see below) |
+| `--network` | One nic per option, repeatable: a libvirt network name (`default`, the default) or `bridge:<brN>` for a host bridge (see below) |
 | `--overwrite` | Destroy and recreate an existing VM with the same name (a running one is refused) |
 | `--console` | Attach to the VM's serial console immediately (`Ctrl+]` to detach) |
 | `--ip-timeout` | Seconds to wait for an IPv4 address after boot, `180` by default (`0` to skip) |
@@ -177,7 +179,39 @@ dedicated directory for the share (not `$HOME` or a system directory).
 A custom template without the `@@GMV_SHARE_MOUNT@@` placeholder gets a
 warning and the share stays unmounted.
 
+#### Networks (--network)
 
+One nic per `--network`, repeatable for a multi-nic VM. Without the
+option, the VM gets one nic on the `default` NAT network as before:
+
+```bash
+sudo ./gmv -n nat-only -s ./fedora.qcow2
+
+# A VM on a host bridge, reachable from other machines on the LAN
+# (the bridge is created with scripts/bridge.sh, see below)
+sudo ./gmv -n on-lan -s ./fedora.qcow2 --network bridge:br0
+
+# Two nics: the NAT one for the host, the bridge one for the LAN
+sudo ./gmv -n both -s ./fedora.qcow2 \
+    --network default --network bridge:br0
+```
+
+The value is either a libvirt network name (NAT for `default`) or
+`bridge:<brN>` for a host bridge; both are validated before the image
+is downloaded, and the creation fails with a clear error if the
+network or the bridge doesn't exist.
+
+The IP address output after `new`/`boot` covers **all** nics: the
+waiting ends only when every nic has an ipv4 (or the timeout runs
+out) — the NAT nic shows up in the libvirt lease database right away,
+a bridge nic has no lease there and its address is queried from the
+guest through the qemu-guest-agent channel (every new VM gets the
+channel automatically; most cloud images ship the agent (the default template installs and
+starts qemu-guest-agent on the first boot, so it works out of the box)). If the
+agent returns nothing for a while, gmv prints a hint to check
+`qemu-guest-agent` in the image instead of hanging silently. A nic
+with no discoverable address (e.g. a static ip without the agent) is
+just not listed.
 
 ### boot — start an existing VM
 
@@ -197,10 +231,11 @@ sudo ./gmv -n myvirt -S --ip-timeout 0  # don't wait for an IP address
 #### The IPv4 address output
 
 After `new` or `boot` (with `--ip-timeout` > 0), `gmv` waits up to
-`--ip-timeout` seconds (`180` by default) for at least one IPv4 lease
-from the libvirt DHCP database, then prints **all** addresses found,
-each labeled with its source network/bridge name, and one
-`ssh root@<ip>` hint per address:
+`--ip-timeout` seconds (`180` by default) for **every nic** of the VM
+to get an IPv4 address — the libvirt DHCP lease database covers the
+libvirt networks, the qemu-guest-agent covers the bridge nics — then
+prints **all** addresses found, each labeled with its source
+network/bridge name, and one `ssh root@<ip>` hint per address:
 
 ```
 Waiting for myvirt to get an ipv4 address (timeout 180s)...

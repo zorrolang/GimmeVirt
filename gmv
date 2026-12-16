@@ -53,6 +53,8 @@ WORK_MODE="new"
 LOG_DIR=""
 SHARE_DIR=""
 SHARE_MOUNT_CMD=""
+VIRT_NETWORKS=()
+VIRT_NETWORK_ARGS=()
 
 # _download_cloud_image <base_url> <filename_pattern> <local_name>
 #
@@ -147,7 +149,7 @@ download_image()
 
 usage()
 {
-	echo "Usage-1: $0 <-n|--name virt_name> [-c ncpu] [-m memsize] [-s|--image-file file] [-D|--download-image name] [--image-root path] [-T|--template name] [-L|--log-dir dir] [--share-dir dir] [--ip-timeout <secs>] [--overwrite] [--console]"
+	echo "Usage-1: $0 <-n|--name virt_name> [-c ncpu] [-m memsize] [-s|--image-file file] [-D|--download-image name] [--image-root path] [-T|--template name] [-L|--log-dir dir] [--share-dir dir] [--network net ...] [--ip-timeout <secs>] [--overwrite] [--console]"
 	echo "Usage-2: $0 <-n|--name virt_name> <-S|--start> [--ip-timeout <secs>] [--console]"
 	echo "Usage-3: $0 <-n|--name virt_name> <-d|--destroy>"
 	echo "Usage-4: $0 <-l|--list>"'
@@ -165,6 +167,7 @@ General options:
     -T|--template		Use a cloud yaml file (as a template) to init the system
     -L|--log-dir			The dir to keep the VM logs (dmesg.log and output.log) in, /var/log/gmv/<name> by default
     --share-dir <dir>		Share a host directory into the VM as virtiofs, mounted at /share
+    --network <net>		A nic of the VM: a libvirt network name (e.g. default) or bridge:<brN> for a host bridge; repeatable for multiple nics, default by default
     --ip-timeout <secs>		Wait for the virt to get an ipv4 address after creation/start, 180 by default, 0 to skip
     -l|--list			List all existed VMs
     -h|--help			usage
@@ -210,7 +213,7 @@ check_args()
 parse_args()
 {
 	local short_opts="c:D:dlL:m:n:s:ST:h"
-	local long_opts="console,destroy,name:,image-file:,image-root:,list,log-dir:,share-dir:,start,template:,overwrite,help,ip-timeout:,download-image:"
+	local long_opts="console,destroy,name:,image-file:,image-root:,list,log-dir:,share-dir:,network:,start,template:,overwrite,help,ip-timeout:,download-image:"
 
 	# Note: The '+' prefix in getopt's option string preserves the existing
 	# behavior that option parsing stops at the first non-option test argument.
@@ -281,6 +284,10 @@ parse_args()
 			;;
 		--share-dir)
 			SHARE_DIR="$2"
+			shift
+			;;
+		--network)
+			VIRT_NETWORKS+=("$2")
 			shift
 			;;
 		--ip-timeout)
@@ -527,6 +534,43 @@ pre_new_virt_share()
 	fi
 }
 
+# Validate the --network values and translate them into virt-install
+# --network args, before any image download/copy. One nic per
+# --network, repeatable; default is the NAT network. A bridge nic
+# (bridge:<brN>, created by scripts/bridge.sh) makes the VM reachable
+# from other machines, a libvirt network name (e.g. default) uses
+# that network (NAT for the default one). Multi-nic VMs: give the
+# option multiple times.
+pre_new_virt_network()
+{
+	local net
+	local br
+
+	if [ ${#VIRT_NETWORKS[@]} -eq 0 ];then
+		VIRT_NETWORKS=(default)
+	fi
+	for net in "${VIRT_NETWORKS[@]}";do
+		[ -n "$net" ] || _fatal "Empty --network value"
+		case "$net" in
+		bridge:*)
+			br=${net#bridge:}
+			[ -n "$br" ] || _fatal "Empty bridge name in --network $net"
+			[ -d "/sys/class/net/$br/bridge" ] || \
+				_fatal "Miss the host bridge $br (scripts/bridge.sh can create it)"
+			VIRT_NETWORK_ARGS+=(--network "bridge=$br")
+			;;
+		*)
+			# net-info output is localized, pin the locale so the
+			# "Active:" match works everywhere (net-list has no
+			# --active option in this libvirt version)
+			LC_ALL=C $VIRSH_PROG net-info "$net" 2>/dev/null | grep -qi "^Active:.*yes" || \
+				_fatal "Libvirt network $net is not active (try: virsh net-start $net)"
+			VIRT_NETWORK_ARGS+=(--network "network=$net")
+			;;
+		esac
+	done
+}
+
 pre_new_virt_rootfs()
 {
 	if [ -z "$IMAGE_FILE_SRC" ];then
@@ -633,7 +677,7 @@ pre_new_virt_others()
 	fi
 
 	VIRT_INSTALL_ARGS+=(--osinfo $VIRT_OSINFO)
-	VIRT_INSTALL_ARGS+=(--network network=default)
+	VIRT_INSTALL_ARGS+=("${VIRT_NETWORK_ARGS[@]}")
 	VIRT_INSTALL_ARGS+=(--graphics none)
 	VIRT_INSTALL_ARGS+=(--import)
 	# Serial0 for host PTY (virsh console ${VIRT_NAME}\)
@@ -652,6 +696,12 @@ pre_new_virt_others()
 	# positional index depends on the fixed serial order above
 	VIRT_INSTALL_ARGS+=(--xml "./devices/serial[2]/source/@append=on")
 	VIRT_INSTALL_ARGS+=(--xml "./devices/serial[3]/source/@append=on")
+	# qemu-guest-agent channel: lets the host query the guest for its
+	# nic addresses (virsh domifaddr --source agent) -- the only way
+	# to see the ip of a bridge nic (it has no dhcp lease in libvirt).
+	# A channel is not a serial, the positional serial xpaths above
+	# are not affected
+	VIRT_INSTALL_ARGS+=(--channel unix,target_type=virtio,name=org.qemu.guest_agent.0)
 	VIRT_INSTALL_ARGS+=(--console pty,target_type=serial)
 
 	if [ "$ATTACH_CONSOLE" != "yes" ];then
@@ -929,6 +979,10 @@ pre_new_virt()
 	# The log dir and share checks must run before pre_new_virt_name:
 	# a failing validation must never come after --overwrite has
 	# already destroyed the old VM
+	# The pure read-only validations first: a bad --network must
+	# fail before any step with side effects (the log dir wipe on
+	# --overwrite, the SELinux changes)
+	pre_new_virt_network
 	pre_new_virt_logdir
 	pre_new_virt_share
 	pre_new_virt_name
@@ -939,12 +993,12 @@ pre_new_virt()
 	pre_new_virt_others
 }
 
-# Wait for the new/started virt to get at least one ipv4 address, then
-# print ALL addresses found (each with its network) and the ssh login
-# hints. Only libvirt-managed networks are covered: addresses from an
-# external network (e.g. a host bridge with its own dhcp) don't show up
-# in the libvirt dhcp leases. Not an error if no address: the virt
-# might not use dhcp
+# Wait until every nic of the new/started virt has an ipv4 address (or
+# the timeout runs out), then print ALL addresses found (each with its
+# network) and the ssh login hints, so the user can pick the right one
+# (e.g. the bridge address for external users, or the default NAT one
+# for the host user). Not an error if some/all addresses are missing:
+# the virt might not use dhcp
 wait_virt_ip()
 {
 	# No need to wait if the user is attaching to the console, or the
@@ -957,24 +1011,28 @@ wait_virt_ip()
 
 	echo "Waiting for ${VIRT_NAME} to get an ipv4 address (timeout ${WAIT_IP_TIMEOUT}s)..."
 	local pairs
-	if _wait_virt_ip ${VIRT_NAME} ${WAIT_IP_TIMEOUT};then
-		pairs=$(_virt_ip_list ${VIRT_NAME})
-		# The lease might have vanished between the two calls above,
-		# don't print empty headers
-		if [ -n "$pairs" ];then
-			echo "${VIRT_NAME} ipv4 address(es):"
-			while read -r net ip;do
-				[ -z "$net" ] && continue
-				echo "  $net    $ip"
-			done <<< "$pairs"
-			echo "You can login by:"
-			while read -r net ip;do
-				[ -z "$net" ] && continue
-				echo "  ssh root@$ip    ($net)"
-			done <<< "$pairs"
-		fi
-	else
-		echo "Warning: no ipv4 address after ${WAIT_IP_TIMEOUT}s, check 'virsh domifaddr ${VIRT_NAME}'"
+	local rc=0
+	_wait_virt_ip ${VIRT_NAME} ${WAIT_IP_TIMEOUT} || rc=$?
+	if [ "$rc" -eq 2 ];then
+		echo "Warning: no ip for the bridge nic(s) via the guest agent after 60s, please check qemu-guest-agent in the image"
+	elif [ "$rc" -ne 0 ];then
+		echo "Warning: not all nics got an ipv4 address, check 'virsh domifaddr ${VIRT_NAME}'"
+	fi
+	# Print whatever addresses are already known, even on a partial
+	# failure: a nic without a discoverable address is just not
+	# listed, the others still are
+	pairs=$(_virt_ip_list ${VIRT_NAME})
+	if [ -n "$pairs" ];then
+		echo "${VIRT_NAME} ipv4 address(es):"
+		while read -r net ip;do
+			[ -z "$net" ] && continue
+			echo "  $net    $ip"
+		done <<< "$pairs"
+		echo "You can login by:"
+		while read -r net ip;do
+			[ -z "$net" ] && continue
+			echo "  ssh root@$ip    ($net)"
+		done <<< "$pairs"
 	fi
 }
 
