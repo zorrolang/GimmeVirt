@@ -192,6 +192,11 @@ _sshkeys_scan()
 	local f
 	local -A read_pubs=()
 
+	# The manifest is process-wide state: the offline and the
+	# cloud-init fallback paths share it, scanning twice would just
+	# duplicate every warning
+	[ -z "$GMV_SSH_KEYS_SCANNED" ] || return 0
+
 	[ -n "$SSH_KEYGEN_PROG" ] || SSH_KEYGEN_PROG=$(type -P ssh-keygen)
 	if [ -z "$SSH_KEYGEN_PROG" ];then
 		echo "Miss ssh-keygen command!" >&2
@@ -235,6 +240,8 @@ _sshkeys_scan()
 			echo "Warning: $f is not a private key file, ignore it!" >&2
 		fi
 	done
+
+	GMV_SSH_KEYS_SCANNED=1
 }
 
 # _virt_image_inspectable <image>

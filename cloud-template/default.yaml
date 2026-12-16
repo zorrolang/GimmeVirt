@@ -15,7 +15,11 @@ growpart:
 # rootfs resize
 resize_rootfs: true
 
-# Create users for testing
+# Create users for testing. Note: the keys in $SSH_KEY_DIR are
+# injected into the rootfs offline by gmv (virt-customize) before the
+# first boot when possible. The placeholders below are the cloud-init
+# fallback: gmv expands them only if the offline injection is
+# unavailable, and strips them otherwise
 users:
   - name: root
     ssh_authorized_keys:
