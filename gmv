@@ -20,6 +20,10 @@ trap cleanup EXIT
 trap "exit \$status" HUP INT QUIT TERM
 cleanup()
 {
+	# The temp cloud-init user-data holds key material, remove it on
+	# every exit path
+	[ -n "$USER_DATA" ] && rm -f "$USER_DATA"
+
 	# If the run failed (status != 0), remove the directory this run
 	# created, unless a domain with the same name exists -- virt-install
 	# might have already started the guest; removing its disks would be
@@ -39,6 +43,7 @@ VIRT_NAME=""
 VIRT_INSTALL_ARGS=()
 MEMORY_SIZE=8192
 CPU_CNT=4
+WAIT_IP_TIMEOUT=180
 WORK_MODE="new"
 
 download_fedora_rawhide()
@@ -79,8 +84,8 @@ download_image()
 
 usage()
 {
-	echo "Usage-1: $0 <-n|--name virt_name> [-c ncpu] [-m memsize] [-s|--image-file file] [--image-root path] [-T|--template name] [-L|--log file] [--overwrite] [--console]"
-	echo "Usage-2: $0 <-n|--name virt_name> <-S|--start> [--console]"
+	echo "Usage-1: $0 <-n|--name virt_name> [-c ncpu] [-m memsize] [-s|--image-file file] [--image-root path] [-T|--template name] [-L|--log file] [--ip-timeout <secs>] [--overwrite] [--console]"
+	echo "Usage-2: $0 <-n|--name virt_name> <-S|--start> [--ip-timeout <secs>] [--console]"
 	echo "Usage-3: $0 <-n|--name virt_name> <-d|--destroy>"
 	echo "Usage-4: $0 <-l|--list>"'
 
@@ -95,6 +100,7 @@ General options:
     --console			Use current terminal to attach to the console of VM
     -T|--template		Use a cloud yaml file (as a template) to init the system
     -L|--log			Log file prefix (dmesg and cloud-init output)
+    --ip-timeout <secs>		Wait for the virt to get an ipv4 address after creation/start, 180 by default, 0 to skip
     -l|--list			List all existed VMs
     -h|--help			usage
 
@@ -134,7 +140,7 @@ check_args()
 parse_args()
 {
 	local short_opts="c:dlL:m:n:s:ST:h"
-	local long_opts="console,destroy,name:,image-file:,image-root:,list,log:,start,template:,overwrite,help"
+	local long_opts="console,destroy,name:,image-file:,image-root:,list,log:,start,template:,overwrite,help,ip-timeout:"
 
 	# Note: The '+' prefix in getopt's option string preserves the existing
 	# behavior that option parsing stops at the first non-option test argument.
@@ -189,6 +195,13 @@ parse_args()
 			;;
 		-L|--log)
 			VIRT_LOG="$2"
+			shift
+			;;
+		--ip-timeout)
+			if ! [[ "$2" =~ ^[0-9]+$ ]];then
+				usage "Invalid --ip-timeout value: $2"
+			fi
+			WAIT_IP_TIMEOUT="$2"
 			shift
 			;;
 		--console)
@@ -284,13 +297,174 @@ create_extra_disks()
 	done
 }
 
+# _gen_user_data <template_yaml>
+#
+# Generate a temp cloud-init user-data file from the template. All ssh
+# keys found in ssh-keys/ are imported into the VM: the public keys
+# (from *.pub files, and derived from private keys whose *.pub file is
+# missing or invalid) go to root's authorized_keys, each private key
+# goes to /root/.ssh/<basename> (0600), and if any private key exists
+# an ssh client config with one IdentityFile per key is installed, so
+# each VM can access other VMs via ssh passwordlessly. If there's no
+# key at all, remove the placeholders and the whole ssh key block, and
+# the template degenerates to the personal ssh keys only. Print the
+# temp file path on success, return 1 (and clean up the temp file) on
+# failure; cleanup() removes the file on exit.
+_gen_user_data()
+{
+	local tpl="$1"
+	local user_data
+	local f
+	local pubdata=""
+	local privnames=""
+	local read_pubs=""
+
+	user_data=$(mktemp /tmp/gmv-$$.user-data.XXXXXX) || {
+		echo "Can't create temp user-data file" >&2
+		return 1
+	}
+
+	if [ -d "$GMV_DIR/ssh-keys" ];then
+		# Collect all valid public keys from *.pub files, remember
+		# the successfully read ones
+		for f in "$GMV_DIR/ssh-keys"/*.pub; do
+			[ -f "$f" ] || continue
+			if $SSH_KEYGEN_PROG -l -f "$f" > /dev/null 2>&1;then
+				pubdata="${pubdata}$(cat "$f")"$'\n'
+				read_pubs="${read_pubs}$(basename "$f" .pub) "
+			else
+				# Keep stdout clean, it's the return channel
+				# of this function
+				echo "Warning: $f is not a public key file, ignore it!" >&2
+			fi
+		done
+		# Collect all private keys (regular non-.pub files), derive
+		# the public key for a private key whose *.pub file is
+		# missing or invalid (a broken foo.pub must not suppress the
+		# derivation and leave authorized_keys empty). The -P "" makes
+		# ssh-keygen fail immediately on a passphrase-protected key
+		# instead of hanging on an interactive /dev/tty prompt, such
+		# keys are warned and skipped
+		for f in "$GMV_DIR/ssh-keys"/*; do
+			[ -f "$f" ] || continue
+			case "$f" in
+			*.pub)
+				continue
+				;;
+			esac
+			if $SSH_KEYGEN_PROG -y -P "" -f "$f" > /dev/null 2>&1;then
+				privnames="${privnames}$(basename "$f")"$'\n'
+				case " $read_pubs " in
+				*" $(basename "$f") "*) ;;
+				*)
+					pubdata="${pubdata}$($SSH_KEYGEN_PROG -y -P "" -f "$f")"$'\n'
+					;;
+				esac
+			else
+				# Keep stdout clean, it's the return channel
+				# of this function
+				echo "Warning: $f is not a private key file, ignore it!" >&2
+			fi
+		done
+	fi
+
+	if [ -n "$pubdata$privnames" ];then
+		# Pass the key material via the environment, not -v: awk -v
+		# mangles C-style backslash escapes, and a pubkey comment
+		# can legitimately contain backslashes
+		GMV_PUBDATA="$pubdata" GMV_PRIVNAMES="$privnames" \
+		GMV_KEYDIR="$GMV_DIR/ssh-keys" $GAWK_PROG '
+			BEGIN {
+				anypriv = 0
+				npub = split(ENVIRON["GMV_PUBDATA"], publist, "\n")
+				npriv = split(ENVIRON["GMV_PRIVNAMES"], privlist, "\n")
+				keydir = ENVIRON["GMV_KEYDIR"]
+				for (i = 1; i <= npriv; i++) {
+					name = privlist[i]
+					if (name == "") continue
+					# Read each private key into memory once, a
+					# repeated "getline line < fname" would read
+					# from EOF after the first use
+					fname = keydir "/" name
+					privdata[name] = ""
+					while ((getline line < fname) > 0)
+						privdata[name] = privdata[name] line "\n"
+					close(fname)
+					sub(/\n$/, "", privdata[name])
+					anypriv = 1
+				}
+			}
+			# Only match placeholder lines, so comments which mention
+			# the placeholders are not touched
+			/^[ \t]*- @@GMV_SSH_PUBKEYS@@[ \t]*$/ {
+				match($0, /^[ \t]*/)
+				indent = substr($0, RSTART, RLENGTH)
+				for (i = 1; i <= npub; i++)
+					if (publist[i] != "")
+						print indent "- " publist[i]
+				next
+			}
+			/^[ \t]*@@GMV_SSH_KEYFILES@@[ \t]*$/ {
+				# Expand into one write_files entry per private key,
+				# with the same indentation style as the template
+				match($0, /^[ \t]*/)
+				indent = substr($0, RSTART, RLENGTH)
+				for (i = 1; i <= npriv; i++) {
+					name = privlist[i]
+					if (name == "") continue
+					print indent "- path: /root/.ssh/" name
+					print indent "  permissions: '\''0600'\''"
+					print indent "  owner: root:root"
+					print indent "  content: |"
+					m = split(privdata[name], lines, "\n")
+					for (j = 1; j <= m; j++)
+						print indent "    " lines[j]
+				}
+				if (anypriv) {
+					print indent "- path: /etc/ssh/ssh_config.d/99-gmv.conf"
+					print indent "  permissions: '\''0644'\''"
+					print indent "  owner: root:root"
+					print indent "  content: |"
+					for (i = 1; i <= npriv; i++) {
+						name = privlist[i]
+						if (name == "") continue
+						print indent "    IdentityFile ~/.ssh/" name
+					}
+					print indent "    StrictHostKeyChecking no"
+					print indent "    UserKnownHostsFile /dev/null"
+				}
+				next
+			}
+			{ print }
+		' "$tpl" > "$user_data" || {
+			rm -f "$user_data"
+			return 1
+		}
+	else
+		# Remove the whole "ssh_authorized_keys:" block: an empty key
+		# left behind would be YAML null (a cloud-init schema
+		# warning) and might even wipe a later offline injection.
+		# Anchor the end pattern like the awk rules do, so a comment
+		# mentioning the placeholder doesn't end the range early
+		sed -e '/^[ \t]*ssh_authorized_keys:[ \t]*$/,/^[ \t]*- @@GMV_SSH_PUBKEYS@@[ \t]*$/d' \
+		    -e '/@@GMV_SSH_KEY_START@@/,/@@GMV_SSH_KEY_END@@/d' \
+		    "$tpl" > "$user_data" || {
+			rm -f "$user_data"
+			return 1
+		}
+	fi
+
+	echo "$user_data"
+}
+
 pre_new_virt_template()
 {
 	if [ ! -f "$GMV_DIR/cloud-template/${VIRT_TEMPLATE}.yaml" ];then
 		_fatal "Miss cloud-template/${VIRT_TEMPLATE}.yaml !"
-	else
-		VIRT_INSTALL_ARGS+=("--cloud-init" "user-data=$GMV_DIR/cloud-template/${VIRT_TEMPLATE}.yaml")
 	fi
+	USER_DATA=$(_gen_user_data "$GMV_DIR/cloud-template/${VIRT_TEMPLATE}.yaml") || \
+		_fatal "Fail to generate the cloud-init user-data"
+	VIRT_INSTALL_ARGS+=("--cloud-init" "user-data=$USER_DATA")
 
 	case "$VIRT_TEMPLATE" in
 	xfstests-xfs)
@@ -378,6 +552,45 @@ pre_new_virt()
 	pre_new_virt_others
 }
 
+# Wait for the new/started virt to get at least one ipv4 address, then
+# print ALL addresses found (each with its network) and the ssh login
+# hints. Only libvirt-managed networks are covered: addresses from an
+# external network (e.g. a host bridge with its own dhcp) don't show up
+# in the libvirt dhcp leases. Not an error if no address: the virt
+# might not use dhcp
+wait_virt_ip()
+{
+	# No need to wait if the user is attaching to the console, or the
+	# waiting is disabled (--ip-timeout 0), or the virt doesn't exist
+	# (e.g. virt-install --dry-run/--print-xml doesn't define it)
+	if [ "$ATTACH_CONSOLE" = "yes" ] || [ "$WAIT_IP_TIMEOUT" -le 0 ];then
+		return 0
+	fi
+	_is_virt_exist "$VIRT_NAME" || return 0
+
+	echo "Waiting for ${VIRT_NAME} to get an ipv4 address (timeout ${WAIT_IP_TIMEOUT}s)..."
+	local pairs
+	if _wait_virt_ip ${VIRT_NAME} ${WAIT_IP_TIMEOUT};then
+		pairs=$(_virt_ip_list ${VIRT_NAME})
+		# The lease might have vanished between the two calls above,
+		# don't print empty headers
+		if [ -n "$pairs" ];then
+			echo "${VIRT_NAME} ipv4 address(es):"
+			while read -r net ip;do
+				[ -z "$net" ] && continue
+				echo "  $net    $ip"
+			done <<< "$pairs"
+			echo "You can login by:"
+			while read -r net ip;do
+				[ -z "$net" ] && continue
+				echo "  ssh root@$ip    ($net)"
+			done <<< "$pairs"
+		fi
+	else
+		echo "Warning: no ipv4 address after ${WAIT_IP_TIMEOUT}s, check 'virsh domifaddr ${VIRT_NAME}'"
+	fi
+}
+
 new_virt()
 {
 	local ret=0
@@ -389,6 +602,7 @@ new_virt()
 	# virt-install exit code, so the EXIT trap can clean up on failure
 	if [ "$ret" -eq 0 ];then
 		echo "Use 'virsh console ${VIRT_NAME}' to attach the running vm, Ctrl + ] to detach"
+		wait_virt_ip
 	fi
 	return $ret
 }
@@ -396,10 +610,11 @@ new_virt()
 boot_virt()
 {
 	if [ "$ATTACH_CONSOLE" != "yes" ];then
-		_virt_start ${VIRT_NAME}
+		_virt_start ${VIRT_NAME} || return $?
 	else
-		_virt_start ${VIRT_NAME} --console
+		_virt_start ${VIRT_NAME} --console || return $?
 	fi
+	wait_virt_ip
 }
 
 list_virt()
@@ -430,9 +645,12 @@ _require_root_permission
 # Only check the commands the chosen work mode actually needs
 case "$WORK_MODE" in
 new)
-	_require_progs curl qemu-img realpath virsh virt-install
+	_require_progs curl gawk qemu-img realpath ssh-keygen virsh virt-install
 	;;
-boot|list|destroy)
+boot)
+	_require_progs gawk virsh
+	;;
+list|destroy)
 	_require_progs virsh
 	;;
 esac

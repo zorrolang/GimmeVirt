@@ -18,6 +18,11 @@ resize_rootfs: true
 # Create users for testing
 users:
   - name: root
+    ssh_authorized_keys:
+      # gmv replaces this line with all public keys found in ssh-keys/
+      # (*.pub files and ones derived from private keys) at VM creation
+      # time, or removes it if there's no key
+      - @@GMV_SSH_PUBKEYS@@
   - name: fsgqa
     gecos: xfstests user 1
     primary_group: fsgqa
@@ -93,6 +98,14 @@ write_files:
     content: |
       PermitRootLogin yes
       PasswordAuthentication yes
+
+  # @@GMV_SSH_KEY_START@@
+  # gmv expands the placeholder below into one write_files entry per
+  # private key found in ssh-keys/ (plus an ssh client config if any
+  # private key), or removes this whole block (and the public keys
+  # line in the users section) if there's no key
+  @@GMV_SSH_KEYFILES@@
+  # @@GMV_SSH_KEY_END@@
 
 # Redirect all output to ttyS2 which will be a file of host. Must be '>'
 # not '>>': for '>>' cloud-init opens the target in append mode, and

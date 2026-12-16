@@ -46,6 +46,82 @@ _virt_start()
 	$VIRSH_PROG start "$@"
 }
 
+# _wait_virt_ip <name> [timeout]
+#
+# Wait for the virt to get at least one ipv4 address (from the libvirt
+# network dhcp lease database). Nothing is printed, return 0 if got at
+# least one address, 1 if timeout (or the virt is not running anymore).
+# The guest loopback (00:00:00:00:00:00 / 127.x) is skipped, it would
+# satisfy the waiting immediately and print a bogus "unknown 127.0.0.1"
+_wait_virt_ip()
+{
+	local vname="$1"
+	local timeout=${2:-180}
+	local waited=0
+	local ip
+
+	while [ "$waited" -lt "$timeout" ];do
+		# The virt might crash or shut down during boot, stop waiting
+		_is_virt_running "$vname" || return 1
+		ip=$($VIRSH_PROG domifaddr "$vname" 2>/dev/null | \
+			awk '$3 == "ipv4" && $2 != "00:00:00:00:00:00" && $4 !~ /^127\./ {print $4}' | \
+			cut -d/ -f1)
+		if [ -n "$ip" ];then
+			return 0
+		fi
+		sleep 5
+		waited=$((waited+5))
+	done
+
+	return 1
+}
+
+# _virt_ip_list <name>
+#
+# Print "<network> <ipv4>" of the virt, one line per address, e.g.
+# "default <ip>". No limit on the number of addresses: one
+# line for each ipv4 dhcp lease. The network name is resolved from the
+# virt xml: the source network/bridge of the interface which owns the
+# lease, matched by mac address -- the only stable key: the lease
+# source names the host-side iface (vnet0, or "-" when the mapping is
+# unknown), which other domifaddr sources don't share.
+_virt_ip_list()
+{
+	local vname="$1"
+	local xml
+	local mac_net
+	local mac
+	local ip
+	local net
+
+	xml=$($VIRSH_PROG dumpxml "$vname" 2>/dev/null) || return 1
+
+	# Parse the virt xml by interface blocks, print "mac network" style
+	# pairs for each interface (mac address first, then the source
+	# network or bridge name). Split records at "<interface" (not at
+	# "</interface>": the record before the first "</interface>" would
+	# contain the disk targets and mess up the first match), and cut
+	# each record off at its own "</interface>" so it can't see
+	# unrelated nodes behind the interfaces
+	mac_net=$(echo "$xml" | $GAWK_PROG -v RS='<interface' '
+		/<mac address=/ {
+			sub(/<\/interface>.*/, "")
+			mac=""; src=""
+			if (match($0, /mac address=\x27([^\x27]+)\x27/, m)) mac=tolower(m[1])
+			if (match($0, /network=\x27([^\x27]+)\x27/, m)) src=m[1]
+			else if (match($0, /bridge=\x27([^\x27]+)\x27/, m)) src=m[1]
+			if (mac != "" && src != "") print mac, src
+		}')
+
+	# Join the dhcp leases with above pairs by mac address
+	while read -r mac ip;do
+		net=$(echo "$mac_net" | awk -v m="$mac" '$1 == m {print $2; exit}')
+		[ -z "$net" ] && net="unknown"
+		echo "$net $ip"
+	done < <($VIRSH_PROG domifaddr "$vname" 2>/dev/null | \
+		awk '$3 == "ipv4" && $2 != "00:00:00:00:00:00" && $4 !~ /^127\./ {split($4, a, "/"); print tolower($2), a[1]}')
+}
+
 _virt_shutdown()
 {
 	$VIRSH_PROG shutdown "$@"

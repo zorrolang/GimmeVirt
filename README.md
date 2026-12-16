@@ -1,2 +1,237 @@
 # GimmeVirt
-"Give me virt". This project is a personal tool to install or boot VM for testing.
+
+"Give me virt". A personal tool to install, boot, and destroy test VMs on
+a libvirt host, driven by `virt-install` + cloud-init.
+
+## Requirements
+
+- A Linux host with libvirt (KVM) and the `default` network active
+- `curl`, `gawk`, `qemu-img`, `realpath`, `ssh-keygen`, `virsh`,
+  `virt-install` (the `new` mode needs them all; `boot` needs `gawk` and
+  `virsh`, `list`/`destroy` only `virsh`)
+- Root permission (`sudo` works)
+- Runs from any directory (the scripts locate the project root
+  themselves)
+
+## Quick start
+
+```bash
+# Generate the shared ssh key (once), used for VM-to-VM passwordless access
+./scripts/ssh_keygen.sh
+
+# (Optional) Copy your host's public key so you can ssh into VMs from the host
+cp ~/.ssh/id_ed25519.pub ssh-keys/
+
+# Create a VM from a local cloud qcow2 image
+sudo ./gmv -n myvirt -s ./my_image_file.qcow2
+```
+
+`gmv` copies the image, sizes it up, creates the extra test disks,
+injects the ssh keys, installs the VM, and starts it. See the work modes
+below for all the details.
+
+## Work modes
+
+`gmv` has four work modes: `new` (create a VM, the default), `boot`
+(start an existing one), `list`, and `destroy`.
+
+### new — create a VM
+
+```
+gmv <-n|--name virt_name> [-c ncpu] [-m memsize] [-s|--image-file file]
+    [--image-root path] [-T|--template name] [-L|--log file]
+    [--overwrite] [--console] [--ip-timeout <secs>]
+```
+
+This is the main mode. It copies a source image as the VM's rootfs
+(resized to 20G), creates extra test disks (e.g., for `/mnt/test` and
+`/mnt/scratch` in xfstests), injects the ssh keys from `ssh-keys/`,
+installs the VM with `virt-install` + cloud-init, and starts it.
+
+| Option | Description |
+|---|---|
+| `-n`, `--name` | Name of the virt (required). Must start with a letter or digit; only `[A-Za-z0-9._-]` is allowed |
+| `-s`, `--image-file` | Local (source) image file, copied as the VM's rootfs. Without it, the latest Fedora Rawhide cloud qcow2 is downloaded automatically to `<image-root>/src_images/` |
+| `--image-root` | The root path of libvirt images, `/var/lib/libvirt/images` by default |
+| `-T`, `--template` | Cloud-init template `cloud-template/<name>.yaml`, `default` by default (see below) |
+| `-c` | The number of vCPUs, `4` by default |
+| `-m` | The size of memory in MB, `8192` by default |
+| `-L`, `--log` | Log file base path, `/tmp/<name>.log` by default (see below) |
+| `--overwrite` | Destroy and recreate an existing VM with the same name (a running one is refused) |
+| `--console` | Attach to the VM's serial console immediately (`Ctrl+]` to detach) |
+| `--ip-timeout` | Seconds to wait for an IPv4 address after boot, `180` by default (`0` to skip) |
+
+Examples:
+
+```bash
+# Create from a local image, with default hardware
+sudo ./gmv -n myvirt -s ./my_image_file.qcow2
+
+# Create without -s: download the latest Fedora Rawhide image first
+sudo ./gmv -n rawhide-test
+
+# Custom hardware and image root (e.g. another disk)
+sudo ./gmv -n big-test -s ./fedora.qcow2 -c 8 -m 16384 --image-root /data/libvirt-images
+
+# Use a custom cloud-init template (cloud-template/my-tpl.yaml)
+sudo ./gmv -n fedora-xfs -s ./fedora.qcow2 -T my-tpl
+
+# Recreate an existing (shut off) VM from scratch
+sudo ./gmv -n fedora-xfs -s ./fedora.qcow2 --overwrite
+```
+
+#### The serial logs (-L)
+
+Every new VM gets three serial channels; two of them are saved to files
+on the host:
+
+| Serial | Purpose | Host file |
+|---|---|---|
+| ttyS0 | pty console (`virsh console <name>`) | — |
+| ttyS1 | kernel dmesg | `<log>.dmesg` |
+| ttyS2 | cloud-init / userspace output | `<log>.output` |
+
+`-L` sets the log base path, `/tmp/<name>.log` by default:
+
+```bash
+sudo ./gmv -L foo/bar.log -n myvirt -s ./fedora.qcow2
+tail -f foo/bar.log.dmesg     # watch the kernel messages
+tail -f foo/bar.log.output    # watch the cloud-init installation
+```
+
+### boot — start an existing VM
+
+```
+gmv <-n|--name virt_name> <-S|--start> [--console] [--ip-timeout <secs>]
+```
+
+Starts an existing VM, then waits for its IPv4 address and prints the
+login hints (unless `--console` is used).
+
+```bash
+sudo ./gmv -n myvirt -S                 # start and wait for the IP
+sudo ./gmv -n myvirt -S --console       # start and attach to the console
+sudo ./gmv -n myvirt -S --ip-timeout 0  # don't wait for an IP address
+```
+
+#### The IPv4 address output
+
+After `new` or `boot` (with `--ip-timeout` > 0), `gmv` waits up to
+`--ip-timeout` seconds (`180` by default) for at least one IPv4 lease
+from the libvirt DHCP database, then prints **all** addresses found,
+each labeled with its source network/bridge name, and one
+`ssh root@<ip>` hint per address:
+
+```
+Waiting for myvirt to get an ipv4 address (timeout 180s)...
+myvirt ipv4 address(es):
+  default    <ip>
+You can login by:
+  ssh root@<ip>    (default)
+```
+
+If the VM has multiple NICs, pick the right address (e.g. the `default`
+NAT one for the host user). Addresses from networks libvirt doesn't
+manage (e.g. a host bridge with an external DHCP) are not visible yet.
+
+To query the address(es) of an existing VM separately, use
+`scripts/ip_get.sh`, which prints the raw `virsh domifaddr` output for
+scripts to parse:
+
+```bash
+sudo ./scripts/ip_get.sh myvirt
+IP=$(sudo ./scripts/ip_get.sh myvirt | awk '/ipv4/ {print $4}' | cut -d/ -f1)
+```
+
+### list — list all VMs
+
+```
+gmv <-l|--list>
+```
+
+```bash
+sudo ./gmv -l
+```
+
+### destroy — destroy a VM
+
+```
+gmv <-n|--name virt_name> <-d|--destroy>
+```
+
+Asks for an interactive confirmation, then removes the domain, its
+disks, and the whole image directory of the VM.
+
+```bash
+sudo ./gmv -n myvirt -d
+Dangerous! You're going to cleanup the whole myvirt VM, are you sure? [y|[n]]: y
+```
+
+## Common notes
+
+- `-h`/`--help` prints the usage and exits 0; works without root permission
+- All arguments after `--` are passed through verbatim to
+  `virt-install` (e.g. `-- --dry-run` or `-- --print-xml` for testing)
+- The exit code is non-zero on any failure, so `gmv` can be safely used
+  in scripts
+- `VIRT_OSINFO` overrides the default `linux2024` osinfo profile (e.g.
+  `fedora-rawhide`)
+
+## ssh keys (VM-to-VM passwordless access)
+
+For multi-machine synchronized testing, VMs need to access each other via
+ssh without a password. All key files dropped into the `ssh-keys/`
+directory are installed into every **new** VM automatically:
+
+- `*.pub` files go to root's `authorized_keys` (drop your host's public
+  key here as well if you want passwordless login from the host)
+- each private key is installed as `/root/.ssh/<basename>` (0600); for a
+  private key without a `.pub` pair, the public key is derived
+  automatically
+- if any private key exists, an ssh client config is installed with one
+  `IdentityFile` per key, `StrictHostKeyChecking no`, and
+  `UserKnownHostsFile /dev/null` (test VM IPs get reused, so host keys
+  change all the time)
+- invalid key files print a warning and are skipped; without any key,
+  no ssh keys or client config are injected
+
+The `ssh-keys/` directory is gitignored — never commit a private key. The
+cloud-init templates only carry placeholders (`@@GMV_SSH_PUBKEYS@@`,
+`@@GMV_SSH_KEYFILES@@`), and the real key content is injected into a temp
+user-data at VM creation time, so no secret ever lives in git.
+
+Generate the shared key with:
+
+```bash
+./scripts/ssh_keygen.sh            # no root needed
+./scripts/ssh_keygen.sh --force    # regenerate
+```
+
+Then create two VMs and check the connectivity:
+
+```bash
+sudo ./gmv -n vm1 -s ./fedora.qcow2
+sudo ./gmv -n vm2 -s ./fedora.qcow2
+ssh root@<vm1-ip>            # login to vm1 with your own key
+# ssh root@<vm2-ip>          # from vm1 to vm2, no password needed
+```
+
+Note: existing VMs keep the old keys; recreate them if you regenerate.
+
+## Cloud-init templates
+
+`-T <name>` selects `cloud-template/<name>.yaml` as the cloud-init
+user-data. The `default` template:
+
+- sets the hostname, creates the `fsgqa`/`fsgqa2`/`123456-fsgqa` test
+  users, and prepares the extra test disks (`/mnt/test`, `/mnt/scratch`)
+- creates three extra thinly-provisioned qcow2 test disks (test-dev 30G,
+  scratch-dev 50G, spare-dev 200G, left bare for tests)
+- sets the root password to `hammer` and enables root password login
+  (handy for `--console` sessions)
+- installs the ssh keys from `ssh-keys/` (see above)
+- installs the xfstests build dependencies
+- streams the kernel ring buffer to ttyS1 and all boot output to ttyS2
+
+Add your own templates as `cloud-template/<name>.yaml` files. The ssh key
+placeholders are optional per template.
