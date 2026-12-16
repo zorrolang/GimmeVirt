@@ -153,7 +153,10 @@ tail -f /var/log/gmv/myvirt/output.log   # watch the cloud-init install
 Test programs inside the VM can submit their logs to the host (or any
 other file server) over ssh: the VM already carries the shared key
 `/root/.ssh/gmv_id`. Authorizing that key on the receiving side is up
-to the user, see the ssh keys section below.
+to the user, see the ssh keys section below. If the guest can't push
+by itself (dead network, already shut off), pull the files out with
+`scripts/log_pull.sh` (see below).
+
 #### Sharing a host directory (--share-dir)
 
 `--share-dir <dir>` exports a host directory into the VM as a virtiofs
@@ -422,3 +425,28 @@ ignored by the koji way).
 
 If the VM doesn't come back, check the kernel messages in the serial log
 (`/var/log/gmv/<name>/dmesg.log` on the host).
+
+## Pulling logs out of a VM (scripts/log_pull.sh)
+
+The rescue path for when the guest can't push its logs out by itself
+(dead network, hung userspace, or the VM is already shut off): pull
+guest files into the VM's log directory with libguestfs — no guest
+cooperation is needed. The VM must be **shut off** (qemu holds a write
+lock on the images of a running VM, which guestfs can't share); a hung
+VM has to be destroyed to recover anyway, and its logs stay on disk:
+
+```
+sudo ./scripts/log_pull.sh [-d|--log-dir dir] <virt_name> <guest-file>...
+```
+
+The files land in `/var/log/gmv/<virt_name>/` by default (`-d`
+overrides); several guest paths can be pulled in one run:
+
+```bash
+sudo ./scripts/log_pull.sh myvirt /var/log/messages
+sudo ./scripts/log_pull.sh -d /data/myvirt-logs myvirt \
+    /var/lib/xfstests/results /var/log/dmesg
+```
+
+Requires `guestfish` (libguestfs-tools); the btrfs preparation for
+RHEL-family hosts (see Requirements) applies here as well.
