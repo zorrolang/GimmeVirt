@@ -13,6 +13,9 @@ a libvirt host, driven by `virt-install` + cloud-init.
   offline ssh key injection; without them (or when the host can't
   inspect the image filesystems) gmv falls back to the cloud-init
   injection automatically
+- `semanage` (policycoreutils-python-utils) for the persistent SELinux
+  labeling of the log directory; without it gmv falls back to `chcon`
+  (the label survives only until the next relabel)
 - Root permission (`sudo` works)
 - Runs from any directory (the scripts locate the project root
   themselves)
@@ -59,7 +62,7 @@ below for all the details.
 ```
 gmv -n|--name <name> [-c ncpu] [-m memsize] [-s|--image-file file]
     [-D|--download-image name] [--image-root path]
-    [-T|--template name] [-L|--log file]
+    [-T|--template name] [-L|--log-dir dir]
     [--overwrite] [--console] [--ip-timeout <secs>]
 ```
 
@@ -77,7 +80,7 @@ installs the VM with `virt-install` + cloud-init, and starts it.
 | `-T`, `--template` | Cloud-init template `cloud-template/<name>.yaml`, `default` by default (see below) |
 | `-c` | The number of vCPUs, `4` by default |
 | `-m` | The size of memory in MB, `8192` by default |
-| `-L`, `--log` | Log file base path, `/tmp/<name>.log` by default (see below) |
+| `-L`, `--log-dir` | Directory to keep the VM logs in (`dmesg.log`, `output.log`), `/var/log/gmv/<name>` by default (see below) |
 | `--overwrite` | Destroy and recreate an existing VM with the same name (a running one is refused) |
 | `--console` | Attach to the VM's serial console immediately (`Ctrl+]` to detach) |
 | `--ip-timeout` | Seconds to wait for an IPv4 address after boot, `180` by default (`0` to skip) |
@@ -104,30 +107,52 @@ sudo ./gmv -n fedora-xfs -s ./fedora.qcow2 -T my-tpl
 sudo ./gmv -n fedora-xfs -s ./fedora.qcow2 --overwrite
 ```
 
-#### The serial logs (-L)
+#### The log directory (-L/--log-dir)
 
-Every new VM gets three serial channels; two of them are saved to files
-on the host:
+Every new VM gets three serial channels; two of them are saved as files
+in the log directory of the VM:
 
 | Serial | Purpose | Host file |
 |---|---|---|
 | ttyS0 | pty console (`virsh console <name>`) | — |
-| ttyS1 | kernel dmesg | `<log>.dmesg` |
-| ttyS2 | cloud-init / userspace output | `<log>.output` |
+| ttyS1 | kernel dmesg | `<dir>/dmesg.log` |
+| ttyS2 | cloud-init / userspace output | `<dir>/output.log` |
+
+`-L` (or `--log-dir`) sets the directory, `/var/log/gmv/<name>` by
+default (note: the directory and all its parent directories must be
+traversable by the `qemu` user — a custom dir under a 0700 home
+directory will not work). All the logs of a VM — these two serial
+files today, and the logs its test programs push out by themselves
+later — are kept in this directory.
 
 The log files are opened in append mode, so they survive domain
 restarts: every reboot (guest reboot, `-S`, or a restart after a kernel
 install) keeps appending to the same files, so the log of a failed boot
-(e.g. a kernel panic) is never wiped. Creating a new VM (including
-`--overwrite`) starts a new log generation and clears the old files.
+(e.g. a kernel panic) is never wiped.
 
-`-L` sets the log base path, `/tmp/<name>.log` by default:
+A new VM is a new generation: `new` refuses to run if the log directory
+already holds files (e.g. the post-mortem logs of a destroyed VM), so
+the old logs are never silently lost — check them first, or pass
+`--overwrite` to wipe the directory and start fresh. gmv only wipes
+directories it created itself (they carry a `.gmv-log` marker with the
+VM name and creation date); a random non-empty directory passed as `-L`
+is refused even with `--overwrite`. `destroy` leaves the log directory
+for post-mortem analysis.
+
+The directory is labeled for qemu automatically (persistent `semanage
+fcontext` rule, `chcon` fallback), so the serial logs can be written on
+SELinux enforcing hosts.
 
 ```bash
-sudo ./gmv -L foo/bar.log -n myvirt -s ./fedora.qcow2
-tail -f foo/bar.log.dmesg     # watch the kernel messages
-tail -f foo/bar.log.output    # watch the cloud-init installation
+sudo ./gmv -n myvirt -s ./fedora.qcow2
+tail -f /var/log/gmv/myvirt/dmesg.log    # watch the kernel messages
+tail -f /var/log/gmv/myvirt/output.log   # watch the cloud-init install
 ```
+
+Test programs inside the VM can submit their logs to the host (or any
+other file server) over ssh: the VM already carries the shared key
+`/root/.ssh/gmv_id`. Authorizing that key on the receiving side is up
+to the user, see the ssh keys section below.
 
 ### boot — start an existing VM
 
@@ -279,6 +304,11 @@ ssh root@<vm1-ip>            # login to vm1 with your own key
 Note: existing VMs keep the old keys; recreate them (or use
 `scripts/ssh_inject.sh`) if you regenerate.
 
+For pushing logs **out of a VM** to a file server (e.g. the host): the
+VM already carries the shared key `/root/.ssh/gmv_id`, but authorizing
+it on the server (adding `ssh-keys/gmv_id.pub` to the server's
+`authorized_keys`) is up to the user.
+
 ## Cloud-init templates
 
 `-T <name>` selects `cloud-template/<name>.yaml` as the cloud-init
@@ -369,4 +399,4 @@ ignored by the koji way).
 | `--timeout <secs>` | How long to wait for the VM to come back after the reboot, `600` by default |
 
 If the VM doesn't come back, check the kernel messages in the serial log
-(`/tmp/<name>.log.dmesg` on the host by default).
+(`/var/log/gmv/<name>/dmesg.log` on the host).
