@@ -16,6 +16,9 @@ a libvirt host, driven by `virt-install` + cloud-init.
 - `semanage` (policycoreutils-python-utils) for the persistent SELinux
   labeling of the log directory; without it gmv falls back to `chcon`
   (the label survives only until the next relabel)
+- `scripts/test_run.sh` needs `ssh`, `scp` and `gawk` on the host (plus
+  `rsync` when `-s` is used; rsync is installed in the VM automatically
+  if it's missing)
 - Root permission (`sudo` works)
 - Runs from any directory (the scripts locate the project root
   themselves)
@@ -460,6 +463,107 @@ ignored by the koji way).
 
 If the VM doesn't come back, check the kernel messages in the serial log
 (`/var/log/gmv/<name>/dmesg.log` on the host).
+
+## Running a test in a VM (scripts/test_run.sh)
+
+The third step of the test flow, after `gmv -n <name>` and
+`scripts/kernel_install.sh`: sync the test source tree into a running
+VM, inject environment variables, run a test command there in the
+background, watch it from the host and pull its log back:
+
+```
+sudo ./scripts/test_run.sh -n <name> <--cmd-file file | -- cmd [args...]>
+    [-s <dir>] [--dst <dir>] [-e KEY=VAL ...] [--env-file file ...]
+    [-L <dir>] [--network net] [--run-id id]
+    [--timeout secs] [--poll secs] [-f] [--detach] [--continue-on-fail]
+sudo ./scripts/test_run.sh -n <name> --attach <run_id|latest> [...]
+sudo ./scripts/test_run.sh -n <name> --stop <run_id|latest> [--network net]
+```
+
+The command — or the non-empty, non-comment lines of `--cmd-file`, run
+one by one with `[step N]` start/end headers (`--continue-on-fail`
+keeps going after a failure and the first failure becomes the exit
+code) — runs **detached** in the VM: its own process group (nohup +
+setsid) under the persistent `/root/gmv-test/<run_id>/` directory (not
+`/tmp`, so a VM crash or reboot does not lose the scene; a shut-off VM
+can still be mined with `scripts/log_pull.sh`). The host script is only
+a stateless watchdog: the remote run fully survives it, so you can
+detach and re-attach freely. Everything after `--` is passed through
+verbatim — option parsing stops there, so the options of the tested
+command (e.g. `-- echo -n -e`) are never eaten.
+
+| Option | Description |
+|---|---|
+| `-s`, `--src <dir>` | Host test directory, rsynced into the VM first (without `.git`) |
+| `--dst <dir>` | Working directory in the VM, `/root/<basename of src>` by default (or `/root` without `-s`) |
+| `-e`, `--env <KEY=VAL>` | Export into the test environment, repeatable, wins over `--env-file` |
+| `--env-file <file>` | Host environment file to source in the VM, repeatable, merged in the given order |
+| `-L`, `--log-dir <dir>` | Host directory to pull the run log into, `/var/log/gmv/<name>` by default |
+| `--network <net>` | Network/bridge of a multi-nic VM to talk to, the `default` network is preferred |
+| `--run-id <id>` | Id of the run, `<date>-<pid>` by default |
+| `--timeout <secs>` | Watchdog timeout, `0` (default) waits forever |
+| `--poll <secs>` | Watchdog poll interval, `15` by default |
+| `-f`, `--follow` | Tail the remote `run.log` while watching |
+| `--detach` | Launch and return at once, print the run id and the attach/stop hints |
+| `--continue-on-fail` | Only with `--cmd-file`: run the remaining steps after a failure |
+| `--attach <id\|latest>` | Watch an existing run (Ctrl+C detaches again) |
+| `--stop <id\|latest>` | Kill the whole process group of an existing run |
+
+The remote layout per run (the `latest` symlink always points at the
+most recent one):
+
+```
+/root/gmv-test/
+├── latest -> /root/gmv-test/<run_id>
+└── <run_id>/
+    ├── env.sh     # the merged environment, also exported as $ENV_FILE
+    ├── run.sh     # the remote wrapper
+    ├── pgid       # the process group id of the run
+    ├── run.log    # stdout + stderr of the run
+    └── status     # the final exit code, written atomically
+```
+
+The merged environment is exported with `set -a` and handed to the
+test as `$ENV_FILE` (the file itself) — the exact mechanism `doltests`
+reads for its multi-machine environment. The `--env-file` files are
+merged first in the given order, then the `-e KEY=VAL` pairs (later
+ones win):
+
+```bash
+sudo ./scripts/test_run.sh -n myvirt \
+    --env-file ./common.env -e 'FSTYP=xfs' -e 'MKFS_OPTS=-m rmapbt=1' \
+    -- ./check -g auto
+```
+
+**Detach / attach / stop.** `--detach` returns right after the launch
+(exit `0`) with the run id and copy-pasteable hints. In the foreground
+mode (and in `--attach`), pressing `Ctrl+C` only detaches the watcher —
+exit code `130`, the remote run keeps going untouched. `--attach
+<run_id|latest>` re-enters the watchdog at any time, also for a run
+which already finished (it just pulls the log and returns the original
+exit code). `--stop` sends TERM to the whole remote process group (the
+test and every child of it), then KILL if it survives.
+
+The log of the run is pulled back atomically to
+`/var/log/gmv/<name>/test-<run_id>.log` (the `.gmv-log` marker rules of
+the log directory section above apply: only a directory this script
+created itself gets marked; a failed pull is a warning, not an error).
+
+**Exit codes** (the contract for the upcoming `scripts/job_submit.sh`):
+
+| Exit code | Meaning |
+|---|---|
+| `0` | The remote test passed, or `--detach` / `--stop` succeeded |
+| `1` | A local error, or the remote test itself returned `1` |
+| `2..123` | The remote test's own exit code |
+| `124` | Watchdog timeout (the run keeps going, re-attach later) |
+| `125` | The VM crashed or shut down during the test |
+| `126` | The remote test process died without a status (OOM/SIGKILL/--stop) |
+| `130` | Detached with `Ctrl+C` (the run keeps going) |
+
+A remote exit code of `124` or above is passed through as-is and marked
+in the summary output, so it can't be confused with the watchdog's own
+codes.
 
 ## Managing host bridges (scripts/bridge.sh)
 
