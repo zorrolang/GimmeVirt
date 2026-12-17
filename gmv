@@ -50,6 +50,9 @@ WAIT_IP_TIMEOUT=180
 DISTRO="fedora-rawhide"
 DISTRO_SET="no"
 WORK_MODE="new"
+LOG_DIR=""
+SHARE_DIR=""
+SHARE_MOUNT_CMD=""
 
 # _download_cloud_image <base_url> <filename_pattern> <local_name>
 #
@@ -144,7 +147,7 @@ download_image()
 
 usage()
 {
-	echo "Usage-1: $0 <-n|--name virt_name> [-c ncpu] [-m memsize] [-s|--image-file file] [-D|--download-image name] [--image-root path] [-T|--template name] [-L|--log file] [--ip-timeout <secs>] [--overwrite] [--console]"
+	echo "Usage-1: $0 <-n|--name virt_name> [-c ncpu] [-m memsize] [-s|--image-file file] [-D|--download-image name] [--image-root path] [-T|--template name] [-L|--log-dir dir] [--share-dir dir] [--ip-timeout <secs>] [--overwrite] [--console]"
 	echo "Usage-2: $0 <-n|--name virt_name> <-S|--start> [--ip-timeout <secs>] [--console]"
 	echo "Usage-3: $0 <-n|--name virt_name> <-d|--destroy>"
 	echo "Usage-4: $0 <-l|--list>"'
@@ -160,7 +163,8 @@ General options:
     -S|--start			Start "-n virt_name" which is existed
     --console			Use current terminal to attach to the console of VM
     -T|--template		Use a cloud yaml file (as a template) to init the system
-    -L|--log			Log file prefix (dmesg and cloud-init output)
+    -L|--log-dir			The dir to keep the VM logs (dmesg.log and output.log) in, /var/log/gmv/<name> by default
+    --share-dir <dir>		Share a host directory into the VM as virtiofs, mounted at /share
     --ip-timeout <secs>		Wait for the virt to get an ipv4 address after creation/start, 180 by default, 0 to skip
     -l|--list			List all existed VMs
     -h|--help			usage
@@ -171,7 +175,7 @@ examples:
   $ sudo gmv -n fedora-xfstests-xfs -s ~/Download/Fedora-rawhide-20260606.qcow2 -T default
   $ sudo gmv --image-root /var/lib/libvirt/images/ --image-file ./my_image_file.qcow2
   $ sudo gmv -d -n fedora-xfstests-xfs
-  $ sudo gmv -L foo/bar.log -n fedora-xfstests-xfs -s ~/Download/Fedora-rawhide-20260606.qcow2 -T default
+  $ sudo gmv -L /var/log/myvirt -n fedora-xfstests-xfs -s ~/Download/Fedora-rawhide-20260606.qcow2 -T default
   $ sudo gmv -l
   $ gmv -h
 '
@@ -206,7 +210,7 @@ check_args()
 parse_args()
 {
 	local short_opts="c:D:dlL:m:n:s:ST:h"
-	local long_opts="console,destroy,name:,image-file:,image-root:,list,log:,start,template:,overwrite,help,ip-timeout:,download-image:"
+	local long_opts="console,destroy,name:,image-file:,image-root:,list,log-dir:,share-dir:,start,template:,overwrite,help,ip-timeout:,download-image:"
 
 	# Note: The '+' prefix in getopt's option string preserves the existing
 	# behavior that option parsing stops at the first non-option test argument.
@@ -271,8 +275,12 @@ parse_args()
 				usage "Conflict options: -d, -S or -l"
 			WORK_MODE="list"
 			;;
-		-L|--log)
-			VIRT_LOG="$2"
+		-L|--log-dir)
+			LOG_DIR="$2"
+			shift
+			;;
+		--share-dir)
+			SHARE_DIR="$2"
 			shift
 			;;
 		--ip-timeout)
@@ -339,6 +347,186 @@ pre_new_virt_name()
 	fi
 }
 
+# The marker file in a gmv-managed log dir. gmv never wipes a log dir
+# which doesn't carry this marker (or isn't empty), so a random
+# directory the user passed as -L is always safe.
+LOG_MARKER=".gmv-log"
+
+# is_print_only_run
+#
+# Are the remaining virt-install args a print-only run
+# (-- --dry-run/--print-xml)? Those are for debugging and must not
+# touch the logs a previous run preserved, nor permanently change the
+# host SELinux configuration.
+is_print_only_run()
+{
+	local arg
+
+	for arg in "${VIRT_REMAIN_ARGS[@]}"; do
+		case "$arg" in
+		--dry-run|--print-xml|--print-xml=*)
+			return 0
+			;;
+		esac
+	done
+	return 1
+}
+
+# _selinux_label_svirt_image <dir> <fcontext-rule>
+#
+# Label a host directory with svirt_image_t so the qemu process
+# (svirt_t) can read/write it -- svirt_t has no access to var_log_t or
+# virt_image_t, only to its own types. Prefer the persistent way
+# (semanage fcontext, recursive restorecon), fall back to chcon (only
+# until the next relabel) when semanage is not available or fails.
+_selinux_label_svirt_image()
+{
+	local dir="$1"
+	local rule="$2"
+	local ctx
+
+	# SELinux disabled (or a non-SELinux distro): nothing to do
+	if ! command -v selinuxenabled >/dev/null || ! selinuxenabled;then
+		return 0
+	fi
+
+	if [ -z "$(type -P semanage)" ] || [ -z "$(type -P restorecon)" ] || \
+	   [ -z "$(type -P matchpathcon)" ];then
+		chcon -R -t svirt_image_t "$dir" 2>/dev/null && \
+			echo "SELinux: label $dir with svirt_image_t (chcon, not persistent)"
+		return 0
+	fi
+
+	# Check the effective label first (only the type matters, the
+	# user/MLS fields differ per policy), to not duplicate the rule
+	ctx=$(matchpathcon -n "$dir" 2>/dev/null)
+	if [[ "$ctx" != *:svirt_image_t:* ]];then
+		if ! semanage fcontext -a -t svirt_image_t "$rule" >/dev/null;then
+			# The policy store might be locked or the path
+			# contain regex special characters, fall back to
+			# chcon so qemu can write the logs NOW
+			chcon -R -t svirt_image_t "$dir" 2>/dev/null && \
+				echo "SELinux: label $dir with svirt_image_t (chcon fallback, not persistent)"
+			return 0
+		fi
+		echo "SELinux: add fcontext rule $rule -> svirt_image_t"
+	fi
+	# -R also relabels the files already inside the directory
+	restorecon -RF "$dir" 2>/dev/null
+}
+
+# logdir_selinux <dir>
+#
+# The serial log files are created and written by the qemu process
+# (svirt_t), which only has rw access to its own types. Label the log
+# dir with svirt_image_t so qemu can write the logs. Prefer the
+# persistent way (semanage fcontext), fall back to chcon (only until
+# the next relabel) when semanage is not available.
+logdir_selinux()
+{
+	local dir="$1"
+	local rule
+
+	# One rule covers all the default log dirs, a custom -L dir gets
+	# its own rule
+	if [ "${dir#/var/log/gmv/}" != "$dir" ];then
+		rule="/var/log/gmv(/.*)?"
+	else
+		rule="$dir(/.*)?"
+	fi
+	_selinux_label_svirt_image "$dir" "$rule"
+	# Also relabel the parent (/var/log/gmv itself), so the actual
+	# label matches the fcontext rule everywhere
+	if [ "${dir#/var/log/gmv/}" != "$dir" ];then
+		restorecon -RF /var/log/gmv 2>/dev/null
+	fi
+}
+pre_new_virt_logdir()
+{
+	if [ -z "$LOG_DIR" ];then
+		LOG_DIR="/var/log/gmv/$VIRT_NAME"
+	fi
+	# qemu resolves the serial paths from its own cwd, absolutize a
+	# relative -L value
+	LOG_DIR=$($REALPATH_PROG -m "$LOG_DIR")
+
+	# Print-only runs (-- --dry-run/--print-xml) are for debugging
+	# and must neither refuse on nor wipe the logs a previous -d
+	# preserved for post-mortem
+	if is_print_only_run;then
+		return 0
+	fi
+
+	# A plain file at the log path (e.g. the old -L foo/bar.log
+	# habit) can't hold the logs
+	if [ -e "$LOG_DIR" ] && [ ! -d "$LOG_DIR" ];then
+		_fatal "Log path $LOG_DIR exists and is not a directory!"
+	fi
+
+	if [ -d "$LOG_DIR" ] && \
+	   [ -n "$(find "$LOG_DIR" -mindepth 1 -maxdepth 1 ! -name "$LOG_MARKER" -print -quit 2>/dev/null)" ];then
+		if [ "$FORCE_OVERWRITE" = "yes" ] && [ -f "$LOG_DIR/$LOG_MARKER" ];then
+			rm -rf "$LOG_DIR"
+		else
+			_fatal "Log dir $LOG_DIR is not empty! Move/check the old logs first, or use --overwrite (gmv only wipes its own log dirs)"
+		fi
+	fi
+
+	mkdir -p "$LOG_DIR" || _fatal "Can't create the log dir: $LOG_DIR"
+	logdir_selinux "$LOG_DIR"
+	# A new generation gets a fresh marker
+	echo "$VIRT_NAME $(date '+%F %T')" > "$LOG_DIR/$LOG_MARKER"
+}
+
+# share_selinux <dir>
+#
+# Make the shared dir accessible to the virt: enable virt_use_fusefs
+# and label the dir (including the files already inside) with
+# svirt_image_t -- the only type svirt_t can read/write.
+share_selinux()
+{
+	local dir="$1"
+
+	# SELinux disabled (or a non-SELinux distro): nothing to do
+	if ! command -v selinuxenabled >/dev/null || ! selinuxenabled;then
+		return 0
+	fi
+
+	if [ "$(getsebool virt_use_fusefs 2>/dev/null | awk '{print $3}')" = "off" ];then
+		setsebool -P virt_use_fusefs on 2>/dev/null && \
+			echo "SELinux: virt_use_fusefs -> on"
+	fi
+
+	_selinux_label_svirt_image "$dir" "$dir(/.*)?"
+}
+
+# pre_new_virt_share
+pre_new_virt_share()
+{
+	if [ -z "$SHARE_DIR" ];then
+		return 0
+	fi
+	if [ ! -d "$SHARE_DIR" ];then
+		_fatal "Miss the --share-dir directory: $SHARE_DIR"
+	fi
+	# Normalize: a relative or trailing-slash path would break the
+	# semanage fcontext rule and the libvirt XML
+	SHARE_DIR=$($REALPATH_PROG -e "$SHARE_DIR")
+
+	SHARE_MOUNT_CMD="- mkdir -p /share && (grep -q '^gmvshare ' /etc/fstab || echo 'gmvshare /share virtiofs defaults,nofail 0 0' >> /etc/fstab) && mount /share"
+
+	VIRT_INSTALL_ARGS+=(--filesystem "source=$SHARE_DIR,target=gmvshare,driver.type=virtiofs")
+	# virtiofs needs a shared memory backing of the domain
+	VIRT_INSTALL_ARGS+=(--memorybacking source.type=memfd,access.mode=shared)
+
+	# Print-only runs must not permanently change the host SELinux
+	# configuration, but the filesystem args above are still built so
+	# the dry-run/print-xml shows the real device setup
+	if ! is_print_only_run;then
+		share_selinux "$SHARE_DIR"
+	fi
+}
+
 pre_new_virt_rootfs()
 {
 	if [ -z "$IMAGE_FILE_SRC" ];then
@@ -387,6 +575,13 @@ pre_new_virt_template()
 	[ -n "$USER_DATA" ] || _fatal "No cloud-init user-data prepared!"
 	VIRT_INSTALL_ARGS+=("--cloud-init" "user-data=$USER_DATA")
 
+	# A custom template without the share mount placeholder can't
+	# mount the --share-dir filesystem automatically
+	if [ -n "$SHARE_DIR" ] && \
+	   ! grep -qE '^[ \t]*- @@GMV_SHARE_MOUNT@@[ \t]*$' "$GMV_DIR/cloud-template/${VIRT_TEMPLATE}.yaml";then
+		echo "Warning: the template has no @@GMV_SHARE_MOUNT@@ placeholder, mount the share in the VM manually: mount -t virtiofs gmvshare /share"
+	fi
+
 	case "$VIRT_TEMPLATE" in
 	xfstests-xfs)
 		create_extra_disks "xfs-test-dev:20G" "xfs-scratch-dev:20G" "xfs-logwrites-dev:10G"
@@ -427,16 +622,6 @@ pre_new_virt_hardware()
 
 pre_new_virt_others()
 {
-	if [ -z "$VIRT_LOG" ];then
-		VIRT_LOG=/tmp/${VIRT_NAME}.log
-	fi
-	# virt-install passes the path to qemu directly; qemu resolves it
-	# from its own cwd (not the user's) and never creates parent dirs,
-	# so absolutize the path and create the dir ourselves. Non-default
-	# dirs also need to be writable by the qemu user (SELinux etc.)
-	VIRT_LOG=$($REALPATH_PROG -m "$VIRT_LOG")
-	mkdir -p "$(dirname "$VIRT_LOG")" || \
-		_fatal "Can not create the directory for $VIRT_LOG"
 	# Use a modern generic Linux profile by default, so virt-install
 	# picks virtio devices. The user can set VIRT_OSINFO to a specific
 	# OS (e.g. fedora-rawhide) to get a more accurate profile.
@@ -451,31 +636,15 @@ pre_new_virt_others()
 	VIRT_INSTALL_ARGS+=(--network network=default)
 	VIRT_INSTALL_ARGS+=(--graphics none)
 	VIRT_INSTALL_ARGS+=(--import)
-	# A new VM is a new generation, the logs of the old generation
-	# (if any) are not needed any more. qemu appends (see below), so
-	# clear them explicitly here. Skip for print-only runs
-	# (-- --dry-run/--print-xml): those are for debugging and must
-	# not wipe the logs a previous -d preserved for post-mortem
-	local print_only=no
-	local arg
-	for arg in "${VIRT_REMAIN_ARGS[@]}"; do
-		if [ "$arg" = "--dry-run" ] || [ "$arg" = "--print-xml" ];then
-			print_only=yes
-			break
-		fi
-	done
-	if [ "$print_only" != "yes" ];then
-		rm -f "${VIRT_LOG}.dmesg" "${VIRT_LOG}.output"
-	fi
 	# Serial0 for host PTY (virsh console ${VIRT_NAME}\)
 	VIRT_INSTALL_ARGS+=(--serial pty)
 	# Serial1 for kernel dmesg log. Note: quote only the value, the
 	# option and the value must stay two separate array elements --
 	# a single "--serial file,path=..." element would reach
 	# virt-install as one argument and its argparse can't parse it
-	VIRT_INSTALL_ARGS+=(--serial "file,path=${VIRT_LOG}.dmesg")
+	VIRT_INSTALL_ARGS+=(--serial "file,path=$LOG_DIR/dmesg.log")
 	# Serial2 for cloud-init running log (userspace)
-	VIRT_INSTALL_ARGS+=(--serial "file,path=${VIRT_LOG}.output")
+	VIRT_INSTALL_ARGS+=(--serial "file,path=$LOG_DIR/output.log")
 	# Open the two file serials in append mode, otherwise qemu
 	# truncates the host log files at every domain start and the
 	# logs of the previous boot (e.g. a kernel panic) are wiped.
@@ -512,7 +681,10 @@ _strip_sshkeys_blocks()
 	# range would delete to EOF). Buffer the block and replay it
 	# when the placeholder never shows up. The @@GMV_SSH_KEY_START@@
 	# / @@GMV_SSH_KEY_END@@ block is dropped the same way.
-	$GAWK_PROG '
+	GMV_SHARECMD="$SHARE_MOUNT_CMD" $GAWK_PROG '
+		BEGIN {
+			sharecmd = ENVIRON["GMV_SHARECMD"]
+		}
 		/^[ \t]*ssh_authorized_keys:[ \t]*$/ {
 			inblock = 1
 			buf = ""
@@ -532,6 +704,15 @@ _strip_sshkeys_blocks()
 		}
 		inkeyblk && /^[ \t]*# @@GMV_SSH_KEY_END@@[ \t]*$/ {
 			inkeyblk = 0
+			next
+		}
+		/^[ \t]*- @@GMV_SHARE_MOUNT@@[ \t]*$/ {
+			# The mount command of --share-dir, or nothing
+			if (sharecmd != "") {
+				match($0, /^[ \t]*/)
+				indent = substr($0, RSTART, RLENGTH)
+				print indent sharecmd
+			}
 			next
 		}
 		!inkeyblk { print }
@@ -597,12 +778,14 @@ gen_sshkeys_userdata()
 		# -v mangles C-style backslash escapes, and a pubkey
 		# comment can legitimately contain backslashes
 		GMV_PUBDATA="$pubdata" GMV_PRIVNAMES="$privnames" \
-		GMV_KEYDIR="$SSH_KEY_DIR" $GAWK_PROG '
+		GMV_KEYDIR="$SSH_KEY_DIR" GMV_SHARECMD="$SHARE_MOUNT_CMD" \
+		$GAWK_PROG '
 			BEGIN {
 				anypriv = 0
 				npub = split(ENVIRON["GMV_PUBDATA"], publist, "\n")
 				npriv = split(ENVIRON["GMV_PRIVNAMES"], privlist, "\n")
 				keydir = ENVIRON["GMV_KEYDIR"]
+				sharecmd = ENVIRON["GMV_SHARECMD"]
 				for (i = 1; i <= npriv; i++) {
 					name = privlist[i]
 					if (name == "") continue
@@ -662,6 +845,15 @@ gen_sshkeys_userdata()
 					}
 					print indent "    StrictHostKeyChecking no"
 					print indent "    UserKnownHostsFile /dev/null"
+				}
+				next
+			}
+			/^[ \t]*- @@GMV_SHARE_MOUNT@@[ \t]*$/ {
+				# The mount command of --share-dir, or nothing
+				if (sharecmd != "") {
+					match($0, /^[ \t]*/)
+					indent = substr($0, RSTART, RLENGTH)
+					print indent sharecmd
 				}
 				next
 			}
@@ -734,6 +926,11 @@ pre_new_virt_sshkeys()
 }
 pre_new_virt()
 {
+	# The log dir and share checks must run before pre_new_virt_name:
+	# a failing validation must never come after --overwrite has
+	# already destroyed the old VM
+	pre_new_virt_logdir
+	pre_new_virt_share
 	pre_new_virt_name
 	pre_new_virt_rootfs
 	pre_new_virt_sshkeys

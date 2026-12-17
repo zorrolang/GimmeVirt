@@ -138,6 +138,11 @@ runcmd:
   # written above
   - [ systemctl, restart, sshd ]
 
+  # Mount the shared host directory as virtiofs (gmv expands the
+  # placeholder line below when --share-dir is given, or removes the
+  # line otherwise)
+  - @@GMV_SHARE_MOUNT@@
+
   # - [ systemctl, enable, --now, cockpit.socket ]
   # build xfstests
   - dnf -y --nogpgcheck --setopt=strict=0 install acl attr automake bc dbench dump e2fsprogs fio gawk gcc gdbm-devel git indent kernel-devel libacl-devel libaio-devel libcap-devel libtool liburing-devel libuuid-devel lvm2 make psmisc python3 quota sed sqlite udftools xfsprogs xfsprogs-devel xfsprogs-xfs_scrub fsverity-utils xfsdump

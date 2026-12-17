@@ -522,7 +522,7 @@ while [ "$waited" -lt "$WAIT_TIMEOUT" ];do
 done
 
 if [ -z "$got" ];then
-	_fatal "$VIRT_NAME didn't come back in ${WAIT_TIMEOUT}s, check its serial log: /tmp/${VIRT_NAME}.log.dmesg"
+	_fatal "$VIRT_NAME didn't come back in ${WAIT_TIMEOUT}s, check its serial log: /var/log/gmv/${VIRT_NAME}/dmesg.log"
 fi
 if [ -n "$expected" ] && [ "$got" != "$expected" ];then
 	_fatal "$VIRT_NAME is running $got, not the expected $expected!"
