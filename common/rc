@@ -31,3 +31,63 @@ _fatal()
 	echo "$*"
 	exit 1
 }
+
+# ssh/scp/rsync helpers for accessing VMs: run as the invoking user
+# (sudo -u $SUDO_USER) so the user's ssh keys are used; test VMs reuse
+# IPs, so never check host keys (LogLevel=ERROR hides the "Permanently
+# added" warning which would pollute automated logs). All scripts which
+# access VMs over ssh should use these helpers.
+SSH_OPTS=(-o BatchMode=yes -o StrictHostKeyChecking=no
+	  -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10
+	  -o LogLevel=ERROR)
+
+# _as_real_user <command> [args...]
+#
+# Run a command as the invoking user when the caller runs under sudo
+# (EUID 0 and SUDO_USER set and not root), otherwise run it directly.
+# sudo resets the environment, so keep SSH_AUTH_SOCK for
+# passphrase-protected keys (which needs the sudoers policy to permit
+# preserving it, see above). Note: _scp_run/_rsync_run run as the
+# invoking user, so local source/destination paths must be accessible
+# to that user, not root.
+_as_real_user()
+{
+	if [ "$EUID" -eq 0 ] && [ -n "$SUDO_USER" ] && [ "$SUDO_USER" != "root" ];then
+		local sudo_opts=(-H -u "$SUDO_USER")
+		[ -n "$SSH_AUTH_SOCK" ] && sudo_opts+=(--preserve-env=SSH_AUTH_SOCK)
+		sudo "${sudo_opts[@]}" "$@"
+	else
+		"$@"
+	fi
+}
+
+# _ssh_run <user@host> [command...]
+_ssh_run()
+{
+	[ $# -lt 1 ] && _fatal "Miss a ssh destination!"
+
+	local host="$1"
+	shift
+	_as_real_user ssh "${SSH_OPTS[@]}" -- "$host" "$@"
+}
+
+# _scp_run <src...> <dst>
+_scp_run()
+{
+	_as_real_user scp "${SSH_OPTS[@]}" "$@"
+}
+
+# _rsync_run <rsync args...>
+#
+# The ssh transport (-e) is built in, syncing to a VM always goes over
+# ssh with the user's keys. A caller can still override it with its own
+# -e (the later one wins in rsync).
+_rsync_run()
+{
+	# ${SSH_OPTS[*]} joins with the first IFS char, pin it down in
+	# case a caller changed IFS
+	local IFS=' '
+
+	[ -z "$(type -P rsync)" ] && _fatal "Miss rsync command!"
+	_as_real_user rsync -e "ssh ${SSH_OPTS[*]}" "$@"
+}

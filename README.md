@@ -38,8 +38,9 @@ below for all the details.
 ### new — create a VM
 
 ```
-gmv <-n|--name virt_name> [-c ncpu] [-m memsize] [-s|--image-file file]
-    [--image-root path] [-T|--template name] [-L|--log file]
+gmv -n|--name <name> [-c ncpu] [-m memsize] [-s|--image-file file]
+    [-D|--download-image name] [--image-root path]
+    [-T|--template name] [-L|--log file]
     [--overwrite] [--console] [--ip-timeout <secs>]
 ```
 
@@ -51,7 +52,8 @@ installs the VM with `virt-install` + cloud-init, and starts it.
 | Option | Description |
 |---|---|
 | `-n`, `--name` | Name of the virt (required). Must start with a letter or digit; only `[A-Za-z0-9._-]` is allowed |
-| `-s`, `--image-file` | Local (source) image file, copied as the VM's rootfs. Without it, the latest Fedora Rawhide cloud qcow2 is downloaded automatically to `<image-root>/src_images/` |
+| `-s`, `--image-file` | Local (source) image file, copied as the VM's rootfs. Without it, a cloud image is downloaded automatically to `<image-root>/src_images/` |
+| `-D`, `--download-image` | Which cloud image to download when no `-s` is given: `fedora-rawhide` (default), `rocky8`, `rocky9` or `rocky10` |
 | `--image-root` | The root path of libvirt images, `/var/lib/libvirt/images` by default |
 | `-T`, `--template` | Cloud-init template `cloud-template/<name>.yaml`, `default` by default (see below) |
 | `-c` | The number of vCPUs, `4` by default |
@@ -69,6 +71,9 @@ sudo ./gmv -n myvirt -s ./my_image_file.qcow2
 
 # Create without -s: download the latest Fedora Rawhide image first
 sudo ./gmv -n rawhide-test
+
+# Download a Rocky Linux cloud image instead
+sudo ./gmv -n rocky-test -D rocky10
 
 # Custom hardware and image root (e.g. another disk)
 sudo ./gmv -n big-test -s ./fedora.qcow2 -c 8 -m 16384 --image-root /data/libvirt-images
@@ -91,6 +96,12 @@ on the host:
 | ttyS1 | kernel dmesg | `<log>.dmesg` |
 | ttyS2 | cloud-init / userspace output | `<log>.output` |
 
+The log files are opened in append mode, so they survive domain
+restarts: every reboot (guest reboot, `-S`, or a restart after a kernel
+install) keeps appending to the same files, so the log of a failed boot
+(e.g. a kernel panic) is never wiped. Creating a new VM (including
+`--overwrite`) starts a new log generation and clears the old files.
+
 `-L` sets the log base path, `/tmp/<name>.log` by default:
 
 ```bash
@@ -102,7 +113,7 @@ tail -f foo/bar.log.output    # watch the cloud-init installation
 ### boot — start an existing VM
 
 ```
-gmv <-n|--name virt_name> <-S|--start> [--console] [--ip-timeout <secs>]
+gmv -n|--name <name> -S|--start [--console] [--ip-timeout <secs>]
 ```
 
 Starts an existing VM, then waits for its IPv4 address and prints the
@@ -156,7 +167,7 @@ sudo ./gmv -l
 ### destroy — destroy a VM
 
 ```
-gmv <-n|--name virt_name> <-d|--destroy>
+gmv -n|--name <name> -d|--destroy
 ```
 
 Asks for an interactive confirmation, then removes the domain, its
@@ -235,3 +246,77 @@ user-data. The `default` template:
 
 Add your own templates as `cloud-template/<name>.yaml` files. The ssh key
 placeholders are optional per template.
+
+## Installing a kernel (scripts/kernel_install.sh)
+
+Install a specified kernel into a running VM and reboot the VM to boot
+it:
+
+```
+sudo ./scripts/kernel_install.sh -n <name> <-k link | -r link | -d dir | -s dir>
+    [-p <pkg>] [--once] [--no-reboot] [--timeout <secs>]
+```
+
+The VM must be running (`gmv -n <name> -S`), and the host accesses it
+via ssh with your own user key — drop your public key into `ssh-keys/`
+before creating the VM (see above). After the installation the script
+explicitly makes the new kernel the default boot entry with `grubby`
+(not trusting the dnf/make install post-scripts, e.g. debug kernels are
+not set by default), reboots the VM, waits for it to come back and
+checks `uname -r`. The host needs `ssh` and `scp` (openssh-clients),
+and `rsync` for the `-s` way.
+
+Four install ways, one and only one of them must be given:
+
+**`-k|--koji <link>`** — a koji buildinfo link
+(`https://koji.fedoraproject.org/koji/buildinfo?buildID=...`) or a
+direct kojipkgs rpm link. The needed sub-packages of the kernel build
+(the kernel meta package, kernel-core, kernel-modules,
+kernel-modules-core, kernel-modules-extra — installing a single
+kernel-core rpm would fail on the kernel-modules-core dependency) are
+downloaded and installed by dnf:
+
+```bash
+sudo ./scripts/kernel_install.sh -n test-vm \
+    -k 'https://koji.fedoraproject.org/koji/buildinfo?buildID=3165383'
+```
+
+**`-r|--repo <link>`** — a dnf repository baseurl or a `*.repo` file
+link, added to the VM, then the package is installed from it:
+
+```bash
+sudo ./scripts/kernel_install.sh -n test-vm \
+    -r 'https://dl.fedoraproject.org/pub/fedora/linux/development/rawhide/Everything/x86_64/os/'
+```
+
+**`-d|--dir <path>`** — a local directory of kernel rpms: the whole
+directory is copied into the VM, the rpms of the chosen package family
+are installed by dnf:
+
+```bash
+sudo ./scripts/kernel_install.sh -n test-vm -d ~/koji-kernel
+```
+
+**`-s|--src <path>`** — a kernel source directory (with a top level
+Makefile): rsync'ed into the VM (without `.git` and build outputs),
+then compiled and installed there. The build dependencies are installed
+in the VM automatically, and the build runs in the background (log:
+`/root/kernel-build.log` in the VM):
+
+```bash
+sudo ./scripts/kernel_install.sh -n test-vm -s ~/linux
+```
+
+`-p|--pkg <name>` selects the package for the koji/repo/dir ways
+(`kernel` by default), e.g. `kernel-debug` for a debug kernel build, or
+with a version: `kernel-7.4.0-0.rc7.53.fc46` (the version part is
+ignored by the koji way).
+
+| Option | Description |
+|---|---|
+| `--once` | Boot the new kernel only once (`grub2-reboot`), the old default kernel comes back on the next reboot — handy for testing an unknown kernel |
+| `--no-reboot` | Only install, don't reboot |
+| `--timeout <secs>` | How long to wait for the VM to come back after the reboot, `600` by default |
+
+If the VM doesn't come back, check the kernel messages in the serial log
+(`/tmp/<name>.log.dmesg` on the host by default).

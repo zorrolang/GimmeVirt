@@ -71,7 +71,10 @@ _try_install()
 # _download <link> [path_to_filename]
 #
 # Automates file downloading by dynamically detecting and using available
-# CLI tools based on priority: aria2c -> curl -> wget.
+# CLI tools based on priority: aria2c -> curl -> wget. If a tool fails,
+# fall back to the next one (some mirrors 403 the aria2 client by its
+# user-agent string, another client's user-agent avoids most of these
+# blocks).
 
 # <link> is required. The target URL to download.
 # <path_to_filename> is optional. The local save destination (e.g.
@@ -83,7 +86,11 @@ _download()
 	local link="$1"
 	local path="$2"
 	local opt=()
-	local ret=0
+	# Non-zero by default: with no download tool installed at all,
+	# this must end in the "No proper way" failure below
+	local ret=1
+	local dir
+	local file
 
 	# Only wget fails on missing parent directories (even with
 	# --force-directories -O overrides it), so make sure the
@@ -94,29 +101,46 @@ _download()
 
 	if [ -n "$(type -P aria2c)" ];then
 		if [ -n "$path" ];then
-			local dir="$(dirname "$path")"
-			local file="$(basename "$path")"
+			dir="$(dirname "$path")"
+			file="$(basename "$path")"
 			opt=(-d "$dir" -o "$file")
 		fi
-		aria2c -s 16 -x 16 "$link" "${opt[@]}"
+		aria2c -s 16 -x 16 --user-agent="curl/8.5.0" "$link" "${opt[@]}"
 		ret=$?
-	elif [ -n "$(type -P curl)" ];then
+		if [ $ret -eq 0 ];then
+			return 0
+		fi
+		# A failed aria2c can leave a partial file and a .aria2
+		# control file behind, clean them before falling back
+		[ -n "$path" ] && rm -f "$path" "$path.aria2"
+		echo "aria2c fails to download $link, falling back"
+	fi
+
+	if [ -n "$(type -P curl)" ];then
 		if [ -n "$path" ];then
 			opt=(--create-dirs -o "$path")
 		fi
 		curl -fL "${opt[@]}" "$link"
 		ret=$?
-	elif [ -n "$(type -P wget)" ]; then
-		if [ -n "$path" ]; then
+		if [ $ret -eq 0 ];then
+			return 0
+		fi
+		echo "curl fails to download $link, falling back"
+	fi
+
+	if [ -n "$(type -P wget)" ];then
+		if [ -n "$path" ];then
 			opt=(-O "$path")
 		fi
 		wget --force-directories --content-disposition "${opt[@]}" "$link"
 		ret=$?
-	else
-		echo "No proper command to download $link"
-		ret=1
 	fi
-	return $ret
+
+	if [ $ret -ne 0 ];then
+		echo "No proper way to download $link"
+		return 1
+	fi
+	return 0
 }
 
 _install_cockpit()

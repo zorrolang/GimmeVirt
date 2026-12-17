@@ -13,6 +13,7 @@ GMV_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 status=1
 NEW_IMAGE_DIR=""
+TMP_IMAGE_DL=""
 
 # cleanup() runs exactly once on every exit path: the signals below only
 # exit, and the EXIT trap is the only place that calls cleanup
@@ -21,8 +22,10 @@ trap "exit \$status" HUP INT QUIT TERM
 cleanup()
 {
 	# The temp cloud-init user-data holds key material, remove it on
-	# every exit path
+	# every exit path; a Ctrl+C during an image download leaves a
+	# multi-hundred-MB partial file behind otherwise
 	[ -n "$USER_DATA" ] && rm -f "$USER_DATA"
+	[ -n "$TMP_IMAGE_DL" ] && rm -f "$TMP_IMAGE_DL" "$TMP_IMAGE_DL.aria2"
 
 	# If the run failed (status != 0), remove the directory this run
 	# created, unless a domain with the same name exists -- virt-install
@@ -44,47 +47,104 @@ VIRT_INSTALL_ARGS=()
 MEMORY_SIZE=8192
 CPU_CNT=4
 WAIT_IP_TIMEOUT=180
+DISTRO="fedora-rawhide"
+DISTRO_SET="no"
 WORK_MODE="new"
 
-download_fedora_rawhide()
+# _download_cloud_image <base_url> <filename_pattern> <local_name>
+#
+# Scrape the newest image matching the pattern from the directory
+# listing of the base_url, download it to $IMAGE_ROOT/src_images/ as
+# the local_name. Set IMAGE_FILE_SRC on success.
+_download_cloud_image()
 {
-	local base="${FED_RAW_CLOUD_x86}"
+	local base="$1"
+	local pattern="$2"
+	local local_name="$3"
 	local name
-	name="$("$CURL_PROG" -sfL "${base}" | \
-		grep -oE 'Fedora-Cloud-Base-Generic-Rawhide-[0-9a-zA-Z.-]+\.x86_64\.qcow2' | \
-		sort -V | tail -n 1)"
+
+	name=$("$CURL_PROG" -sfL "$base" | \
+		grep -oE "$pattern" | sort -uV | tail -n 1)
 
 	if [ -z "$name" ];then
-		echo "Error: Can't get latest fedora rawhide image"
+		echo "Error: Can't get the latest image from $base"
 		return 1
 	fi
 
-	local src="$IMAGE_ROOT/src_images/Fedora-Cloud-Base-Generic-Rawhide.qcow2"
+	local src="$IMAGE_ROOT/src_images/$local_name"
 	local tmpsrc="$src.tmp.$$"
-	# Download to a temp file first, a failed download must not destroy
-	# the previously cached image
-	rm -f "$tmpsrc"
+	# Download to a temp file first, a failed download must not
+	# destroy the previously cached image. Clean stale aria2 control
+	# files of the temp name too, a failed download can leave one.
+	# Remember the temp name so cleanup() can remove a partial file
+	# when the run is interrupted mid-download
+	TMP_IMAGE_DL="$tmpsrc"
+	rm -f "$tmpsrc" "$tmpsrc.aria2"
 	_download "${base}${name}" "$tmpsrc" || {
-		rm -f "$tmpsrc"
+		rm -f "$tmpsrc" "$tmpsrc.aria2"
 		return 1
 	}
 	mv "$tmpsrc" "$src" || {
-		rm -f "$tmpsrc"
+		rm -f "$tmpsrc" "$tmpsrc.aria2"
 		return 1
 	}
+
 	IMAGE_FILE_SRC="$src"
 	return 0
 }
 
-# Only support fedora rawhide currently
+download_fedora_rawhide()
+{
+	_download_cloud_image "${FED_RAW_CLOUD_x86}" \
+		'Fedora-Cloud-Base-Generic-Rawhide-[0-9a-zA-Z.-]+\.x86_64\.qcow2' \
+		Fedora-Cloud-Base-Generic-Rawhide.qcow2
+}
+
+download_rocky8()
+{
+	_download_cloud_image "${ROCKY_8_CLOUD_x86}" \
+		'Rocky-8-GenericCloud-Base-[0-9a-zA-Z.-]+\.x86_64\.qcow2' \
+		Rocky-8-GenericCloud-Base.qcow2
+}
+
+download_rocky9()
+{
+	_download_cloud_image "${ROCKY_9_CLOUD_x86}" \
+		'Rocky-9-GenericCloud-Base-[0-9a-zA-Z.-]+\.x86_64\.qcow2' \
+		Rocky-9-GenericCloud-Base.qcow2
+}
+
+download_rocky10()
+{
+	_download_cloud_image "${ROCKY_10_CLOUD_x86}" \
+		'Rocky-10-GenericCloud-Base-[0-9a-zA-Z.-]+\.x86_64\.qcow2' \
+		Rocky-10-GenericCloud-Base.qcow2
+}
+
 download_image()
 {
-	download_fedora_rawhide || _fatal "Fail to download fedora rawhide qcow2"
+	case "$DISTRO" in
+	fedora-rawhide)
+		download_fedora_rawhide || _fatal "Fail to download fedora rawhide qcow2"
+		;;
+	rocky8)
+		download_rocky8 || _fatal "Fail to download rocky 8 qcow2"
+		;;
+	rocky9)
+		download_rocky9 || _fatal "Fail to download rocky 9 qcow2"
+		;;
+	rocky10)
+		download_rocky10 || _fatal "Fail to download rocky 10 qcow2"
+		;;
+	*)
+		usage "Unknown --download-image: $DISTRO"
+		;;
+	esac
 }
 
 usage()
 {
-	echo "Usage-1: $0 <-n|--name virt_name> [-c ncpu] [-m memsize] [-s|--image-file file] [--image-root path] [-T|--template name] [-L|--log file] [--ip-timeout <secs>] [--overwrite] [--console]"
+	echo "Usage-1: $0 <-n|--name virt_name> [-c ncpu] [-m memsize] [-s|--image-file file] [-D|--download-image name] [--image-root path] [-T|--template name] [-L|--log file] [--ip-timeout <secs>] [--overwrite] [--console]"
 	echo "Usage-2: $0 <-n|--name virt_name> <-S|--start> [--ip-timeout <secs>] [--console]"
 	echo "Usage-3: $0 <-n|--name virt_name> <-d|--destroy>"
 	echo "Usage-4: $0 <-l|--list>"'
@@ -95,6 +155,7 @@ General options:
     -n|--name			The name of virt, it is necessary!
     -d|--destroy		Destroy the <name> virtual machine specified by -n option
     -s|--image-file		local (source) image file, will be copied to be test system
+    -D|--download-image <name>	Download a cloud image of <name> if no -s is given: fedora-rawhide (default), rocky8, rocky9 or rocky10
     --image-root		The root path of libvirt images, /var/lib/libvirt/images by default
     -S|--start			Start "-n virt_name" which is existed
     --console			Use current terminal to attach to the console of VM
@@ -106,6 +167,7 @@ General options:
 
 examples:
   $ sudo gmv -n myvirt -s ./my_image_file.qcow2
+  $ sudo gmv -n rocky-test -D rocky10
   $ sudo gmv -n fedora-xfstests-xfs -s ~/Download/Fedora-rawhide-20260606.qcow2 -T default
   $ sudo gmv --image-root /var/lib/libvirt/images/ --image-file ./my_image_file.qcow2
   $ sudo gmv -d -n fedora-xfstests-xfs
@@ -134,13 +196,17 @@ check_args()
 		if ! [[ "$VIRT_NAME" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]];then
 			usage "Invalid virt name \"$VIRT_NAME\", must start with a letter or digit, only [A-Za-z0-9._-] is allowed!"
 		fi
+		# -s (local image) and -D (online download) are exclusive
+		if [ "$DISTRO_SET" = "yes" ] && [ -n "$IMAGE_FILE_SRC" ];then
+			usage "Conflict options: -s and -D"
+		fi
 	fi
 }
 
 parse_args()
 {
-	local short_opts="c:dlL:m:n:s:ST:h"
-	local long_opts="console,destroy,name:,image-file:,image-root:,list,log:,start,template:,overwrite,help,ip-timeout:"
+	local short_opts="c:D:dlL:m:n:s:ST:h"
+	local long_opts="console,destroy,name:,image-file:,image-root:,list,log:,start,template:,overwrite,help,ip-timeout:,download-image:"
 
 	# Note: The '+' prefix in getopt's option string preserves the existing
 	# behavior that option parsing stops at the first non-option test argument.
@@ -169,6 +235,18 @@ parse_args()
 			;;
 		-s|--image-file)
 			IMAGE_FILE_SRC="$2"
+			shift
+			;;
+		-D|--download-image)
+			case "$2" in
+			fedora-rawhide|rocky8|rocky9|rocky10)
+				DISTRO="$2"
+				DISTRO_SET="yes"
+				;;
+			*)
+				usage "Invalid --download-image value: $2"
+				;;
+			esac
 			shift
 			;;
 		--image-root)
@@ -530,12 +608,38 @@ pre_new_virt_others()
 	VIRT_INSTALL_ARGS+=(--network network=default)
 	VIRT_INSTALL_ARGS+=(--graphics none)
 	VIRT_INSTALL_ARGS+=(--import)
+	# A new VM is a new generation, the logs of the old generation
+	# (if any) are not needed any more. qemu appends (see below), so
+	# clear them explicitly here. Skip for print-only runs
+	# (-- --dry-run/--print-xml): those are for debugging and must
+	# not wipe the logs a previous -d preserved for post-mortem
+	local print_only=no
+	local arg
+	for arg in "${VIRT_REMAIN_ARGS[@]}"; do
+		if [ "$arg" = "--dry-run" ] || [ "$arg" = "--print-xml" ];then
+			print_only=yes
+			break
+		fi
+	done
+	if [ "$print_only" != "yes" ];then
+		rm -f "${VIRT_LOG}.dmesg" "${VIRT_LOG}.output"
+	fi
 	# Serial0 for host PTY (virsh console ${VIRT_NAME}\)
 	VIRT_INSTALL_ARGS+=(--serial pty)
-	# Serial1 for kernel dmesg log
-	VIRT_INSTALL_ARGS+=(--serial file,path=${VIRT_LOG}.dmesg)
+	# Serial1 for kernel dmesg log. Note: quote only the value, the
+	# option and the value must stay two separate array elements --
+	# a single "--serial file,path=..." element would reach
+	# virt-install as one argument and its argparse can't parse it
+	VIRT_INSTALL_ARGS+=(--serial "file,path=${VIRT_LOG}.dmesg")
 	# Serial2 for cloud-init running log (userspace)
-	VIRT_INSTALL_ARGS+=(--serial file,path=${VIRT_LOG}.output)
+	VIRT_INSTALL_ARGS+=(--serial "file,path=${VIRT_LOG}.output")
+	# Open the two file serials in append mode, otherwise qemu
+	# truncates the host log files at every domain start and the
+	# logs of the previous boot (e.g. a kernel panic) are wiped.
+	# Note: --xml only affects the first matching node, and the
+	# positional index depends on the fixed serial order above
+	VIRT_INSTALL_ARGS+=(--xml "./devices/serial[2]/source/@append=on")
+	VIRT_INSTALL_ARGS+=(--xml "./devices/serial[3]/source/@append=on")
 	VIRT_INSTALL_ARGS+=(--console pty,target_type=serial)
 
 	if [ "$ATTACH_CONSOLE" != "yes" ];then
