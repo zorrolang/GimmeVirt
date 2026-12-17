@@ -9,9 +9,28 @@ a libvirt host, driven by `virt-install` + cloud-init.
 - `curl`, `gawk`, `qemu-img`, `realpath`, `ssh-keygen`, `virsh`,
   `virt-install` (the `new` mode needs them all; `boot` needs `gawk` and
   `virsh`, `list`/`destroy` only `virsh`)
+- `virt-customize` and `virt-filesystems` (libguestfs-tools) for the
+  offline ssh key injection; without them (or when the host can't
+  inspect the image filesystems) gmv falls back to the cloud-init
+  injection automatically
 - Root permission (`sudo` works)
 - Runs from any directory (the scripts locate the project root
   themselves)
+
+### RHEL 10 hosts: btrfs image support
+
+RHEL 10 removed the btrfs kernel module from the default repos, so the
+guestfs appliance can't inspect btrfs images (e.g. the Fedora Rawhide
+cloud image) out of the box. To enable it (note: the `devel` repo and
+the package names are RHEL-internal; downstream clones like Rocky may
+name them differently):
+
+```bash
+sudo dnf config-manager --set-enabled devel
+sudo dnf install kernel-modules-internal libguestfs-fssupport
+# kernel-modules-internal provides btrfs.ko
+# libguestfs-fssupport provides the btrfs userspace tools in the appliance
+```
 
 ## Quick start
 
@@ -191,14 +210,17 @@ Dangerous! You're going to cleanup the whole myvirt VM, are you sure? [y|[n]]: y
 ## ssh keys (VM-to-VM passwordless access)
 
 For multi-machine synchronized testing, VMs need to access each other via
-ssh without a password. All key files dropped into the `ssh-keys/`
-directory are installed into every **new** VM automatically:
+ssh without a password. All key files dropped into `$SSH_KEY_DIR`
+(default `$GMV_DIR/ssh-keys`, overridable by the environment, e.g.
+`SSH_KEY_DIR=/data/my-keys` — note: sudo resets the environment, use
+`sudo SSH_KEY_DIR=/data/my-keys ./gmv ...`) are installed into every
+**new** VM automatically:
 
 - `*.pub` files go to root's `authorized_keys` (drop your host's public
   key here as well if you want passwordless login from the host)
 - each private key is installed as `/root/.ssh/<basename>` (0600); for a
-  private key without a `.pub` pair, the public key is derived
-  automatically
+  private key whose `*.pub` file is missing or invalid, the public key
+  is derived automatically
 - if any private key exists, an ssh client config is installed with one
   `IdentityFile` per key, `StrictHostKeyChecking no`, and
   `UserKnownHostsFile /dev/null` (test VM IPs get reused, so host keys
@@ -206,10 +228,37 @@ directory are installed into every **new** VM automatically:
 - invalid key files print a warning and are skipped; without any key,
   no ssh keys or client config are injected
 
-The `ssh-keys/` directory is gitignored — never commit a private key. The
-cloud-init templates only carry placeholders (`@@GMV_SSH_PUBKEYS@@`,
-`@@GMV_SSH_KEYFILES@@`), and the real key content is injected into a temp
-user-data at VM creation time, so no secret ever lives in git.
+The default `ssh-keys/` directory is gitignored (an overridden
+directory elsewhere is not - make sure not to commit it). Never commit
+a private key.
+
+The keys are injected into the rootfs image **offline** with
+`virt-customize` before the first boot (deterministic, SELinux-clean).
+If the host can't inspect the image filesystems, gmv **falls back** to
+the cloud-init injection automatically: the fallback expands the
+`@@GMV_SSH_PUBKEYS@@` / `@@GMV_SSH_KEYFILES@@` placeholders of the
+template into a temp user-data (in the offline case they are stripped
+instead, so the literal placeholders never reach the VM). The creation
+output tells you which way was used:
+
+```
+ssh keys: offline (virt-customize)     # the preferred way
+ssh keys: cloud-init (fallback)        # guestfs unavailable, or the
+                                       #   offline injection failed
+ssh keys: none                         # no valid key in $SSH_KEY_DIR
+```
+
+Both ways share the same key scanning/validation, and both were tested
+on Fedora (btrfs) and Rocky 8 (xfs). To add/update the keys of an
+**existing** shut-off VM without recreating it, use the standalone
+tool (it reads the same `$SSH_KEY_DIR`, and supports `--user <name>`;
+unlike gmv it REQUIRES virt-customize/virt-filesystems — there is no
+fallback):
+
+```bash
+sudo ./scripts/ssh_inject.sh /var/lib/libvirt/images/myvm/rootfs.qcow2
+sudo ./scripts/ssh_inject.sh /var/lib/libvirt/images/myvm/rootfs.qcow2 --user fsgqa
+```
 
 Generate the shared key with:
 
@@ -227,7 +276,8 @@ ssh root@<vm1-ip>            # login to vm1 with your own key
 # ssh root@<vm2-ip>          # from vm1 to vm2, no password needed
 ```
 
-Note: existing VMs keep the old keys; recreate them if you regenerate.
+Note: existing VMs keep the old keys; recreate them (or use
+`scripts/ssh_inject.sh`) if you regenerate.
 
 ## Cloud-init templates
 
