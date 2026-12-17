@@ -145,7 +145,10 @@ runcmd:
 
   # - [ systemctl, enable, --now, cockpit.socket ]
   # build xfstests
-  - dnf -y --nogpgcheck --setopt=strict=0 install acl attr automake bc dbench dump e2fsprogs fio gawk gcc gdbm-devel git indent kernel-devel libacl-devel libaio-devel libcap-devel libtool liburing-devel libuuid-devel lvm2 make psmisc python3 quota sed sqlite udftools xfsprogs xfsprogs-devel xfsprogs-xfs_scrub fsverity-utils xfsdump
+  - dnf -y --nogpgcheck --setopt=strict=0 install acl attr automake bc dbench dump e2fsprogs fio gawk gcc gdbm-devel git indent kernel-devel libacl-devel libaio-devel libcap-devel libtool liburing-devel libuuid-devel lvm2 make psmisc python3 quota qemu-guest-agent sed sqlite udftools xfsprogs xfsprogs-devel xfsprogs-xfs_scrub fsverity-utils xfsdump
+  # gmv queries the nic addresses through the agent, make sure it is
+  # running (bridge nics have no dhcp lease in libvirt)
+  - systemctl enable --now qemu-guest-agent
   - |
     set -e
     wipefs -a /dev/vdb
