@@ -63,7 +63,7 @@ below for all the details.
 gmv -n|--name <name> [-c ncpu] [-m memsize] [-s|--image-file file]
     [-D|--download-image name] [--image-root path]
     [-T|--template name] [-L|--log-dir dir]
-    [--overwrite] [--console] [--ip-timeout <secs>]
+    [--share-dir dir] [--overwrite] [--console] [--ip-timeout <secs>]
 ```
 
 This is the main mode. It copies a source image as the VM's rootfs
@@ -81,6 +81,7 @@ installs the VM with `virt-install` + cloud-init, and starts it.
 | `-c` | The number of vCPUs, `4` by default |
 | `-m` | The size of memory in MB, `8192` by default |
 | `-L`, `--log-dir` | Directory to keep the VM logs in (`dmesg.log`, `output.log`), `/var/log/gmv/<name>` by default (see below) |
+| `--share-dir` | Share a host directory into the VM as virtiofs, mounted at `/share` (see below) |
 | `--overwrite` | Destroy and recreate an existing VM with the same name (a running one is refused) |
 | `--console` | Attach to the VM's serial console immediately (`Ctrl+]` to detach) |
 | `--ip-timeout` | Seconds to wait for an IPv4 address after boot, `180` by default (`0` to skip) |
@@ -153,6 +154,27 @@ Test programs inside the VM can submit their logs to the host (or any
 other file server) over ssh: the VM already carries the shared key
 `/root/.ssh/gmv_id`. Authorizing that key on the receiving side is up
 to the user, see the ssh keys section below.
+#### Sharing a host directory (--share-dir)
+
+`--share-dir <dir>` exports a host directory into the VM as a virtiofs
+filesystem, mounted at `/share` on the first boot by cloud-init (and
+re-mounted after every reboot via `/etc/fstab`):
+
+```bash
+sudo ./gmv -n myvirt -s ./fedora.qcow2 --share-dir /data/vm-share
+```
+
+The guest kernel needs virtiofs support (stock >= 5.4 kernels have it,
+RHEL 8 family backported it in 8.6+), and gmv sets up the host side
+automatically (the `virt_use_fusefs` SELinux boolean and the
+`svirt_image_t` label of the shared directory and the files already
+inside it). Note: virtiofs only supports the passthrough access mode,
+so guest-created files keep their guest ownership on the host. Use a
+dedicated directory for the share (not `$HOME` or a system directory).
+A custom template without the `@@GMV_SHARE_MOUNT@@` placeholder gets a
+warning and the share stays unmounted.
+
+
 
 ### boot — start an existing VM
 
