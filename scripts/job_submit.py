@@ -54,22 +54,9 @@ SSH_OPTS = ["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no",
             "-o", "UserKnownHostsFile=/dev/null", "-o", "ConnectTimeout=10",
             "-o", "LogLevel=ERROR"]
 
-RE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
-RE_ENVKEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+from job_schema import RE_NAME, validate_job
+
 RE_MAC = re.compile(r"^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$")
-RE_PKG = re.compile(r"^[A-Za-z0-9._-]+$")
-RE_HTTP = re.compile(r"^https?://")
-
-TOP_FIELDS = {"schema_version", "job_name", "network", "fail_fast",
-              "defaults", "vms"}
-DEFAULTS_FIELDS = {"kernel", "test"}
-KERNEL_FIELDS = {"way", "source", "pkg", "once", "no_reboot", "timeout"}
-TEST_DEFAULTS_FIELDS = {"src", "dst", "timeout", "env"}
-VM_FIELDS = {"name", "role", "kernel", "env", "tests"}
-TEST_FIELDS = {"name", "cmd", "src", "dst", "env", "timeout"}
-KERNEL_WAYS = ("koji", "repo", "dir", "src")
-
-_ABSENT = object()
 
 
 def die(msg):
@@ -77,277 +64,11 @@ def die(msg):
     sys.exit(1)
 
 
-def check_fields(obj, allowed, where):
-    for key in obj:
-        if key not in allowed:
-            die(f'Unknown field "{key}" in {where}')
-
-
-def get_req_str(obj, key, where, regex=None):
-    if key not in obj:
-        die(f'Miss the "{key}" field in {where}')
-    v = obj[key]
-    if not isinstance(v, str):
-        die(f"{where}.{key} must be a string")
-    if not v:
-        die(f"{where}.{key} must not be empty")
-    if regex and not regex.match(v):
-        die(f'Invalid {where}.{key} "{v}"')
-    return v
-
-
-def opt_str(obj, key, where, regex=None):
-    if key not in obj or obj[key] is None:
-        return None
-    v = obj[key]
-    if not isinstance(v, str):
-        die(f"{where}.{key} must be a string")
-    if regex and not regex.match(v):
-        die(f'Invalid {where}.{key} "{v}"')
-    return v
-
-
-def opt_bool(obj, key, where, default=False):
-    if key not in obj:
-        return default
-    v = obj[key]
-    if not isinstance(v, bool):
-        die(f"{where}.{key} must be a boolean")
-    return v
-
-
-def opt_int(obj, key, where):
-    if key not in obj or obj[key] is None:
-        return None
-    v = obj[key]
-    if isinstance(v, bool) or not isinstance(v, int):
-        die(f"{where}.{key} must be an integer (bool is not accepted)")
-    if v < 0:
-        die(f"{where}.{key} must not be negative: {v}")
-    return v
-
-
-def check_env(env, where):
-    if not isinstance(env, dict):
-        die(f"{where} must be an object of KEY: value strings")
-    out = {}
-    for k, v in env.items():
-        if not isinstance(k, str) or not RE_ENVKEY.match(k):
-            die(f'Invalid env key "{k}" in {where}')
-        if not isinstance(v, str):
-            die(f'The value of the env key "{k}" in {where} must be a string')
-        out[k] = v
-    return out
-
-
-def check_host_dir(path, where):
-    if not isinstance(path, str) or not path.strip():
-        die(f"{where} must be a non-empty string (a host directory)")
-    p = os.path.abspath(os.path.normpath(path))
-    if not os.path.isdir(p):
-        die(f"Can't find the test source directory ({where}): {path}")
-    return p
-
-
-def check_abs_path(path, where):
-    if not path.startswith("/"):
-        die(f"{where} must be an absolute path: {path}")
-    return os.path.normpath(path)
-
-
-def parse_kernel_block(k, where):
-    """Parse and type-check a complete kernel block (way/source set)."""
-    check_fields(k, KERNEL_FIELDS, where)
-    way = get_req_str(k, "way", where)
-    if way not in KERNEL_WAYS:
-        die(f'Invalid kernel way "{way}" in {where} (koji/repo/dir/src)')
-    source = get_req_str(k, "source", where)
-    pkg = k.get("pkg", "kernel")
-    if not isinstance(pkg, str) or not RE_PKG.match(pkg):
-        die(f'Invalid {where}.pkg "{pkg}"')
-    once = opt_bool(k, "once", where)
-    no_reboot = opt_bool(k, "no_reboot", where)
-    timeout = opt_int(k, "timeout", where)
-    return {"way": way, "source": source, "pkg": pkg, "once": once,
-            "no_reboot": no_reboot, "timeout": timeout}
-
-
-def check_kernel_partial(k, where):
-    """Type-check a per-VM kernel object (fields may be partial)."""
-    check_fields(k, KERNEL_FIELDS, where)
-    for key in k:
-        if k[key] is None:
-            die(f'Null is not allowed inside {where} ("{key}"), omit the field instead')
-    if "way" in k and k["way"] not in KERNEL_WAYS:
-        die(f'Invalid kernel way "{k["way"]}" in {where} (koji/repo/dir/src)')
-    for key in ("way", "source"):
-        if key in k and (not isinstance(k[key], str) or not k[key].strip()):
-            die(f"{where}.{key} must be a non-empty string")
-    if "pkg" in k and (not isinstance(k["pkg"], str) or not RE_PKG.match(k["pkg"])):
-        die(f'Invalid {where}.pkg "{k["pkg"]}"')
-    for key in ("once", "no_reboot"):
-        if key in k and not isinstance(k[key], bool):
-            die(f"{where}.{key} must be a boolean")
-    if "timeout" in k:
-        opt_int(k, "timeout", where)
-
-
-def check_kernel_source(k, where):
-    """Validate way/source together, AFTER the defaults+vm merge. The
-    local paths are made absolute right away: stage 2 runs
-    kernel_install.sh with cwd=GMV_DIR, a relative source would
-    resolve against the repo, not the caller's directory."""
-    way, source = k["way"], k["source"]
-    if not isinstance(source, str) or not source.strip():
-        die(f"The kernel source of the {way} way must be a non-empty string ({where})")
-    if way in ("koji", "repo"):
-        if not RE_HTTP.match(source):
-            die(f"The kernel source of the {way} way must be an http(s) link: {source}")
-    else:
-        source = os.path.abspath(os.path.normpath(source))
-        if way == "dir":
-            if not os.path.isdir(source):
-                die(f"Can't find the kernel rpm directory: {source}")
-        elif not os.path.isfile(os.path.join(source, "Makefile")):
-            die(f"Can't find the kernel source tree (no Makefile): {source}")
-        k["source"] = source
-
-
-def load_job(path):
-    try:
-        with open(path) as f:
-            job = json.load(f)
-    except OSError as e:
-        die(f"Can't read the job file {path}: {e}")
-    except json.JSONDecodeError as e:
-        die(f"Invalid JSON in {path}: {e}")
-    if not isinstance(job, dict):
-        die("The job JSON must be an object")
-    check_fields(job, TOP_FIELDS, "the job object")
-    # In Python "True == 1" holds, an explicit bool check keeps a
-    # JSON "schema_version": true from slipping through
-    sv = job.get("schema_version")
-    if isinstance(sv, bool) or sv != 1:
-        die(f"Only schema_version 1 is supported, got {sv!r}")
-    job["job_name"] = get_req_str(job, "job_name", "the job object", RE_NAME)
-    job["network"] = get_req_str(job, "network", "the job object")
-    if job["network"].startswith("bridge:"):
-        die(f'Invalid network "{job["network"]}": use the bridge name directly '
-            f'(e.g. "br0"), not "bridge:<name>"')
-    if not RE_NAME.match(job["network"]):
-        die(f'Invalid network name "{job["network"]}"')
-    job["fail_fast"] = opt_bool(job, "fail_fast", "the job object")
-
-    defaults = job.get("defaults", {})
-    if defaults is None or not isinstance(defaults, dict):
-        die('"defaults" must be an object (or omitted)')
-    check_fields(defaults, DEFAULTS_FIELDS, "defaults")
-    d_kernel = None
-    if "kernel" in defaults:
-        if defaults["kernel"] is None or not isinstance(defaults["kernel"], dict):
-            die("defaults.kernel must be an object")
-        d_kernel = parse_kernel_block(defaults["kernel"], "defaults.kernel")
-        check_kernel_source(d_kernel, "defaults.kernel")
-
-    d_test = defaults.get("test", {})
-    if d_test is None or not isinstance(d_test, dict):
-        die("defaults.test must be an object")
-    check_fields(d_test, TEST_DEFAULTS_FIELDS, "defaults.test")
-    d_src = opt_str(d_test, "src", "defaults.test")
-    if d_src is not None:
-        d_src = check_host_dir(d_src, "defaults.test.src")
-    d_dst = opt_str(d_test, "dst", "defaults.test")
-    if d_dst is not None:
-        d_dst = check_abs_path(d_dst, "defaults.test.dst")
-    d_timeout = opt_int(d_test, "timeout", "defaults.test")
-    d_env = check_env(d_test.get("env", {}), "defaults.test.env")
-
-    vms_raw = job.get("vms")
-    if not isinstance(vms_raw, list) or not vms_raw:
-        die('Miss the "vms" list (at least one VM)')
-    seen = set()
-    vms = []
-    for i, vm in enumerate(vms_raw):
-        where = f"vms[{i}]"
-        if not isinstance(vm, dict):
-            die(f"{where} must be an object")
-        check_fields(vm, VM_FIELDS, where)
-        name = get_req_str(vm, "name", where, RE_NAME)
-        if name in seen:
-            die(f'Duplicate VM name "{name}" in the job')
-        seen.add(name)
-        role = vm.get("role")
-        if role is not None and role not in ("SERVER", "CLIENT"):
-            die(f'Invalid role "{role}" in {where} (SERVER, CLIENT, or omitted/null)')
-        vmenv = check_env(vm.get("env", {}), f"{where}.env")
-
-        vm_kernel = vm.get("kernel", _ABSENT)
-        eff_kernel = None
-        if vm_kernel is not _ABSENT:
-            if vm_kernel is not None:
-                if not isinstance(vm_kernel, dict):
-                    die(f"{where}.kernel must be an object, null, or omitted")
-                check_kernel_partial(vm_kernel, f"{where}.kernel")
-                eff_kernel = dict(d_kernel or {})
-                eff_kernel.update(vm_kernel)
-                if "way" not in eff_kernel or "source" not in eff_kernel:
-                    die(f"{where}.kernel misses way/source and no defaults.kernel is set")
-                check_kernel_source(eff_kernel, f"{where}.kernel")
-        else:
-            eff_kernel = d_kernel
-
-        tests_raw = vm.get("tests", [])
-        if tests_raw is None:
-            tests_raw = []
-        if not isinstance(tests_raw, list):
-            die(f"{where}.tests must be a list")
-        tests = []
-        for j, t in enumerate(tests_raw):
-            tw = f"{where}.tests[{j}]"
-            if not isinstance(t, dict):
-                die(f"{tw} must be an object")
-            check_fields(t, TEST_FIELDS, tw)
-            tname = get_req_str(t, "name", tw)
-            cmd = t.get("cmd")
-            if not isinstance(cmd, list) or not cmd or \
-               any(not isinstance(c, str) for c in cmd):
-                die(f"{tw}.cmd must be a non-empty list of strings")
-            src = t.get("src", _ABSENT)
-            if src is not _ABSENT and src is not None:
-                src = check_host_dir(src, f"{tw}.src")
-            dst = opt_str(t, "dst", tw)
-            if dst is not None:
-                dst = check_abs_path(dst, f"{tw}.dst")
-            tenv = check_env(t.get("env", {}), f"{tw}.env")
-            ttimeout = opt_int(t, "timeout", tw)
-            tests.append({"name": tname, "cmd": list(cmd), "src": src,
-                          "dst": dst, "env": tenv, "timeout": ttimeout})
-
-        # The effective (src, dst, timeout) per test: an explicit null
-        # src skips the sync; the default dst is /root/<src basename>
-        for t in tests:
-            src = t["src"] if t["src"] is not _ABSENT else d_src
-            dst = t["dst"] if t["dst"] is not None else d_dst
-            if src is not None and not dst:
-                dst = "/root/" + os.path.basename(src.rstrip("/"))
-            if not dst:
-                # A skipped sync still keeps the working directory of
-                # defaults.test.src (skipping the sync must not change
-                # the directory), unless dst is given
-                if d_src:
-                    dst = "/root/" + os.path.basename(d_src.rstrip("/"))
-                else:
-                    dst = "/root"
-            timeout = t["timeout"] if t["timeout"] is not None else d_timeout
-            t["eff"] = (src, dst, timeout)
-
-        vms.append({"name": name, "role": role, "eff_kernel": eff_kernel,
-                    "env": vmenv, "tests": tests, "ip": None,
-                    "kernel_rc": None, "kernel_log": None, "uname": None,
-                    "test_results": [], "test_marks": []})
-    job["d_env"] = d_env
-    job["vms"] = vms
-    return job
+def print_schema_errors(errors):
+    """Print the full validation report, one (field: message) line per
+    error, then the caller exits 1."""
+    for where, msg in errors:
+        print(f"{where}: {msg}", file=sys.stderr)
 
 
 def run_virsh(*args, ok_fail=False):
@@ -779,7 +500,18 @@ def main():
         if shutil.which(cmd) is None:
             die(f"Miss {cmd} command!")
 
-    job = load_job(args.job_json)
+    job, errors = validate_job(args.job_json)
+    if errors:
+        print_schema_errors(errors)
+        sys.exit(1)
+    # The runtime fields of every VM, filled by the stages
+    for vm in job["vms"]:
+        vm["ip"] = None
+        vm["kernel_rc"] = None
+        vm["kernel_log"] = None
+        vm["uname"] = None
+        vm["test_results"] = []
+        vm["test_marks"] = []
     job_id = args.job_id
     if job_id is None:
         job_id = f"{job['job_name']}-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}"
