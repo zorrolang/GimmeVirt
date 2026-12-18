@@ -2,3 +2,4 @@
 # Never commit the private key!
 ssh-keys/
 CLAUDE.md
+scripts/__pycache__/

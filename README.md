@@ -19,6 +19,9 @@ a libvirt host, driven by `virt-install` + cloud-init.
 - `scripts/test_run.sh` needs `ssh`, `scp` and `gawk` on the host (plus
   `rsync` when `-s` is used; rsync is installed in the VM automatically
   if it's missing)
+- `scripts/job_submit.py` needs `python3` (already present on the host
+  via virt-install), `virsh` and `ssh`, plus the requirements of the
+  stages it runs (kernel_install.sh / test_run.sh)
 - Root permission (`sudo` works)
 - Runs from any directory (the scripts locate the project root
   themselves)
@@ -564,6 +567,87 @@ created itself gets marked; a failed pull is a warning, not an error).
 A remote exit code of `124` or above is passed through as-is and marked
 in the summary output, so it can't be confused with the watchdog's own
 codes.
+
+## Submitting a job (scripts/job_submit.py)
+
+The multi-machine scheduler: one JSON file describes the whole job (the
+VMs, their roles, the kernel to install, the tests to run), and
+`job_submit.py` drives it through the same primitives used by hand —
+`scripts/kernel_install.sh` and `scripts/test_run.sh`:
+
+```
+sudo ./scripts/job_submit.py job.json [--job-id <id>]
+```
+
+The `job_id` defaults to `<job_name>-<date>-<pid>` (override with
+`--job-id`; an existing archive directory is never overwritten). Four
+stages:
+
+1. validate the JSON and every referenced path, check that all VMs are
+   running and reachable over the `network`, resolve every VM's IPv4
+   on it, and archive the job config
+2. install the kernels concurrently (a hard barrier: any failure
+   aborts the whole job, the other in-flight installs finish normally)
+3. run the tests: one worker per VM (tests of one VM in order, VMs in
+   parallel), each test through `scripts/test_run.sh` with the merged
+   environment
+4. write the summary
+
+Everything lands under `/var/log/gmv/jobs/<job_id>/`: the verbatim
+`job.json` (the rerun recipe), `summary.json` (topology, kernel
+versions, per-test exit codes and log paths), `test-<run_id>.log` per
+test (the stdout/stderr of the `test_run.sh` watchdog itself: its
+progress lines and warnings), and `stop-<run_id>.log` when fail_fast
+stopped a run. The guest-side logs are pulled into the usual per-VM
+directories: `/var/log/gmv/<vm>/test-<run_id>.log` holds the actual
+stdout/stderr of the remote test command (run ids are
+`<job_id>-<vm>-<n>`), and the kernel installs log to
+`/var/log/gmv/<vm>/kernel-install-<job_id>.log`.
+
+Minimal example (no kernel install, one test per VM):
+
+```json
+{
+  "schema_version": 1,
+  "job_name": "quick-test",
+  "network": "default",
+  "vms": [
+    {"name": "vm1", "kernel": null,
+     "tests": [{"name": "smoke", "cmd": ["./runtest", "tests/xfs/001"]}]}
+  ]
+}
+```
+
+The full field set: `fail_fast` (default `false`) — on a node-level
+failure of one VM (exit codes `124`/`125`/`126`) stop the other VMs'
+running tests; a normal test failure (`1..123`) never triggers it.
+`defaults.kernel` (one of `way`: `koji`/`repo`/`dir`/`src`, plus
+`source`, `pkg`, `once`, `no_reboot`, `timeout` — the same options as
+`kernel_install.sh`) and `defaults.test` (`src`, `dst`, `timeout`,
+`env`). Per-VM overrides: `kernel` (tri-state: omitted inherits
+`defaults.kernel`, `null` skips the install, an object shallow-merges
+field by field), `role` (`SERVER`/`CLIENT`/omitted), `env`, and the
+ordered `tests` array (`name`, `cmd` as an argv list, optional `src`
+/`dst`/`env`/`timeout` overrides; `"src": null` skips the sync but
+keeps the working directory of `defaults.test.src`, unless `dst` is
+given). The environment is merged `defaults.test.env` → topology →
+`vms[i].env` → `tests[j].env`; in a job with roles, the
+`SERVERS`/`CLIENTS` variables
+(space-separated IPv4 addresses of the job network, the Beaker
+convention `doltests` reads) are injected into every VM which has a
+role. The test source is only synced for the first test of each
+`(src, dst)` sequence.
+
+The `network` field names the nic like `gmv`/`test_run.sh` do: a
+libvirt network name (`default`) or a host bridge name (`br0`) — not
+`bridge:<name>`. `kernel_install.sh` has no `--network` (it prefers
+the VM's default-network address for the host→VM access), while the
+tests run over the job network explicitly.
+
+Exit codes: `0` if everything passed (including a job with no tests
+and successful/omitted kernel installs), `1` for any failure; the
+details are always in `summary.json`. All VMs must be running VMs of
+this host's libvirt.
 
 ## Managing host bridges (scripts/bridge.sh)
 
