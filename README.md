@@ -22,6 +22,7 @@ a libvirt host, driven by `virt-install` + cloud-init.
 - `scripts/job_submit.py` needs `python3` (already present on the host
   via virt-install), `virsh` and `ssh`, plus the requirements of the
   stages it runs (kernel_install.sh / test_run.sh)
+- `scripts/job_generate.py` only needs `python3`, no root
 - Root permission (`sudo` works)
 - Runs from any directory (the scripts locate the project root
   themselves)
@@ -648,6 +649,57 @@ Exit codes: `0` if everything passed (including a job with no tests
 and successful/omitted kernel installs), `1` for any failure; the
 details are always in `summary.json`. All VMs must be running VMs of
 this host's libvirt.
+
+## Generating a job (scripts/job_generate.py)
+
+Render a job JSON from the CLI alone, or from a base JSON plus CLI
+overrides — or validate a hand-written one. A pure local tool, no
+root needed, completely suite-agnostic:
+
+```
+./scripts/job_generate.py [--template FILE|NAME] [options]
+./scripts/job_generate.py --validate job.json [--schema-only]
+```
+
+```
+sudo ./scripts/job_submit.py out.json      # the hint printed with --out
+```
+
+Without `--template`, the job starts from a minimal skeleton
+(`job_name` "job", `network` "default") and the VMs are built from
+`--vm-name` (role-less), `--server` and `--client` — at least one VM
+is required. `-- CMD ...` writes `tests=[{"name": "run", "cmd":
+[...]}]` to every constructed VM:
+
+```bash
+./scripts/job_generate.py --server srv --client cli1 cli2 \
+    -e FSTYP=nfs -e MKFS_OPTS='-m rmapbt=1' --src ./tests \
+    -- ./runtest -t nfs:xfs tests/nfs
+```
+
+`--template` takes a local JSON file path (or a name looked up under
+`job-templates/<name>.json`, a directory this repository does not
+ship — maintain your own) and the per-role options REPLACE the
+matching VM lists of the template; `-- CMD ...` then targets every
+CLIENT VM when the template has CLIENT roles, all its VMs otherwise.
+
+| Option | Meaning |
+|---|---|
+| `--out FILE` | Write the JSON to a file; without it the stdout carries the pure JSON (the submit hint only prints with `--out`, on stderr) |
+| `--job-name`, `--network`, `--fail-fast` | The top-level fields |
+| `--vm-name NAME ...` | Role-less VMs (pure CLI: built; template: replace the role-less list), repeatable |
+| `--server NAME ...`, `--client NAME ...` | SERVER/CLIENT VMs (pure CLI: built; template: replace the role's list), repeatable |
+| `--src`, `--dst`, `--timeout` | `defaults.test` fields (the block is only created when something sets it) |
+| `-e KEY=VAL` | Into `defaults.test.env`, repeatable |
+| `--kernel WAY SOURCE` + `--pkg`/`--once`/`--no-reboot`/`--kernel-timeout` | Build a `defaults.kernel` block |
+| `-- CMD ...` | The test command (every constructed VM, or every CLIENT of a template which has CLIENT roles) |
+| `--set PATH=VAL` | Deep override, strongest, repeatable: dot-separated path, integer segments index lists (out of range is an error), values under `*.env.*` stay raw strings, others are parsed as JSON literals when possible |
+
+The generated JSON is self-checked against the schema (without the
+host path existence checks, so it can be generated ahead of time).
+`--validate` runs the full check including the host paths by default
+(`--schema-only` skips them) and prints every problem with its field
+path, exit `1` if any.
 
 ## Managing host bridges (scripts/bridge.sh)
 
