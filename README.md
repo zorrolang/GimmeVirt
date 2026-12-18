@@ -19,10 +19,10 @@ a libvirt host, driven by `virt-install` + cloud-init.
 - `scripts/test_run.sh` needs `ssh`, `scp` and `gawk` on the host (plus
   `rsync` when `-s` is used; rsync is installed in the VM automatically
   if it's missing)
-- `scripts/job_submit.py` needs `python3` (already present on the host
+- `job/submit.py` needs `python3` (already present on the host
   via virt-install), `virsh` and `ssh`, plus the requirements of the
   stages it runs (kernel_install.sh / test_run.sh)
-- `scripts/job_generate.py` only needs `python3`, no root
+- `job/generate.py` only needs `python3`, no root
 - Root permission (`sudo` works)
 - Runs from any directory (the scripts locate the project root
   themselves)
@@ -553,7 +553,7 @@ The log of the run is pulled back atomically to
 the log directory section above apply: only a directory this script
 created itself gets marked; a failed pull is a warning, not an error).
 
-**Exit codes** (the contract for the upcoming `scripts/job_submit.sh`):
+**Exit codes** (the contract for `job/submit.py`):
 
 | Exit code | Meaning |
 |---|---|
@@ -569,15 +569,15 @@ A remote exit code of `124` or above is passed through as-is and marked
 in the summary output, so it can't be confused with the watchdog's own
 codes.
 
-## Submitting a job (scripts/job_submit.py)
+## Submitting a job (job/submit.py)
 
 The multi-machine scheduler: one JSON file describes the whole job (the
 VMs, their roles, the kernel to install, the tests to run), and
-`job_submit.py` drives it through the same primitives used by hand —
+`job/submit.py` drives it through the same primitives used by hand —
 `scripts/kernel_install.sh` and `scripts/test_run.sh`:
 
 ```
-sudo ./scripts/job_submit.py job.json [--job-id <id>]
+sudo ./job/submit.py job.json [--job-id <id>]
 ```
 
 The `job_id` defaults to `<job_name>-<date>-<pid>` (override with
@@ -650,19 +650,19 @@ and successful/omitted kernel installs), `1` for any failure; the
 details are always in `summary.json`. All VMs must be running VMs of
 this host's libvirt.
 
-## Generating a job (scripts/job_generate.py)
+## Generating a job (job/generate.py)
 
 Render a job JSON from the CLI alone, or from a base JSON plus CLI
 overrides — or validate a hand-written one. A pure local tool, no
 root needed, completely suite-agnostic:
 
 ```
-./scripts/job_generate.py [--template FILE|NAME] [options]
-./scripts/job_generate.py --validate job.json [--schema-only]
+./job/generate.py [--template FILE|NAME] [options]
+./job/generate.py --validate job.json [--schema-only]
 ```
 
 ```
-sudo ./scripts/job_submit.py out.json      # the hint printed with --out
+sudo ./job/submit.py out.json      # the hint printed with --out
 ```
 
 Without `--template`, the job starts from a minimal skeleton
@@ -672,13 +672,13 @@ is required. `-- CMD ...` writes `tests=[{"name": "run", "cmd":
 [...]}]` to every constructed VM:
 
 ```bash
-./scripts/job_generate.py --server srv --client cli1 cli2 \
+./job/generate.py --server srv --client cli1 cli2 \
     -e FSTYP=nfs -e MKFS_OPTS='-m rmapbt=1' --src ./tests \
     -- ./runtest -t nfs:xfs tests/nfs
 ```
 
 `--template` takes a local JSON file path (or a name looked up under
-`job-templates/<name>.json`, a directory this repository does not
+`job/templates/<name>.json`, a directory this repository does not
 ship — maintain your own) and the per-role options REPLACE the
 matching VM lists of the template; `-- CMD ...` then targets every
 CLIENT VM when the template has CLIENT roles, all its VMs otherwise.

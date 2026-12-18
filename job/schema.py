@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0+
 # Copyright (c) 2026 Zorro Lang <zlang@kernel.org>. All Rights Reserved.
 
-"""Validation of the schema v1 job JSON, shared by job_submit.py and
-the upcoming job_generate.py.
+"""Validation of the schema v1 job JSON, shared by job/submit.py and job/generate.py.
 
 A pure library: no sys.exit, nothing printed -- the callers decide how
 to present the errors. Both entry points collect ALL problems (not

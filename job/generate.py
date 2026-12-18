@@ -8,8 +8,8 @@ pure local tool: no root needed, nothing talks to the VMs, and it is
 completely suite-agnostic (no scenario names are hardcoded).
 
 Usage:
-  job_generate.py [--template FILE|NAME] [options]
-  job_generate.py --validate job.json [--schema-only]
+  job/generate.py [--template FILE|NAME] [options]
+  job/generate.py --validate job.json [--schema-only]
 
 Pure CLI mode (no --template): the job starts from a minimal skeleton
 (schema_version 1, job_name "job", network "default") and the VMs are
@@ -19,7 +19,7 @@ actually sets it (no empty defaults.test.env). -- CMD ... writes
 tests=[{"name": "run", "cmd": [...]}] to every constructed VM.
 
 Template mode: --template takes a local JSON file path, or a name
-resolved under job-templates/<name>.json (the job-templates/
+resolved under job/templates/<name>.json (the job/templates/
 directory is not required to exist). The per-role options then
 REPLACE the matching VM lists of the template (--vm-name replaces the
 role-less VMs), and -- CMD ... targets every CLIENT VM when the
@@ -64,10 +64,9 @@ import os
 import sys
 from pathlib import Path
 
-from job_schema import validate_job, validate_job_dict
+from schema import validate_job, validate_job_dict
 
-GMV_DIR = Path(__file__).resolve().parent.parent
-TPL_DIR = GMV_DIR / "job-templates"
+TPL_DIR = Path(__file__).resolve().parent / "templates"
 
 
 def die(msg):
@@ -76,7 +75,7 @@ def die(msg):
 
 
 def load_template(value):
-    """A local JSON file path, or a name under job-templates/."""
+    """A local JSON file path, or a name under job/templates/."""
     if os.path.isfile(value):
         path = value
     else:
@@ -292,7 +291,7 @@ def generate(args):
                 f.write(out)
         except OSError as e:
             die(f"Can't write {args.out}: {e}")
-        print(f"sudo ./scripts/job_submit.py {args.out}", file=sys.stderr)
+        print(f"sudo ./job/submit.py {args.out}", file=sys.stderr)
     else:
         print(out, end="")
 
@@ -311,7 +310,7 @@ def validate_mode(args):
 
 def main():
     ap = argparse.ArgumentParser(
-        prog="job_generate",
+        prog="generate",
         description="Render a schema v1 job JSON (pure CLI or from a "
                     "template file), or validate a hand-written job file")
     ap.add_argument("--validate", metavar="JOB",
@@ -320,7 +319,7 @@ def main():
                     help="with --validate: skip the host path checks")
     ap.add_argument("--template", metavar="FILE|NAME",
                     help="start from a local JSON file, or a name under "
-                    "job-templates/")
+                    "job/templates/")
     ap.add_argument("--out", metavar="FILE")
     ap.add_argument("--job-name")
     ap.add_argument("--network")

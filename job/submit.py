@@ -28,7 +28,7 @@ network name ("default") or a host bridge name ("br0").
 Exit codes: 0 = everything passed, 1 = anything else (the per-step
 details are in summary.json).
 
-Usage: sudo job_submit.py <job.json> [--job-id <id>] [-h]
+Usage: sudo job/submit.py <job.json> [--job-id <id>] [-h]
 """
 
 import argparse
@@ -54,7 +54,7 @@ SSH_OPTS = ["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no",
             "-o", "UserKnownHostsFile=/dev/null", "-o", "ConnectTimeout=10",
             "-o", "LogLevel=ERROR"]
 
-from job_schema import RE_NAME, validate_job
+from schema import RE_NAME, validate_job
 
 RE_MAC = re.compile(r"^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$")
 
@@ -487,7 +487,7 @@ def print_summary(s):
 
 def main():
     ap = argparse.ArgumentParser(
-        prog="job_submit", add_help=True,
+        prog="submit", add_help=True,
         description="Run a multi-machine test job (see the README)")
     ap.add_argument("job_json", help="the job config JSON file")
     ap.add_argument("--job-id", help="override the job id "
